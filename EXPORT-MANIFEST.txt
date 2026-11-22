@@ -1,7 +1,7 @@
 # 导出清单（由 scripts/ci/export_public.py 生成，勿手改）
 source-repo    private（私有开发树）
 source-commit  omitted（私有开发树；对账见导出日志）
-exported-at    2026-11-14T12:50:15Z
+exported-at    2026-11-22T11:41:02Z
 mock-token     00112233445566778899aabbccddeeff
 transforms
   - 敏感值：测试用握手 token 换成 mock，真机型号换成占位符
@@ -116,7 +116,7 @@ files
   sdk/facade/src/test/kotlin/io/github/slchy/glasses2grok/sdk/ThreadingTest.kt 054a0bbaf8736313
   sdk/gradle/wrapper/gradle-wrapper.jar                                  2db75c40782f5e8b
   sdk/gradle/wrapper/gradle-wrapper.properties                           2caec011a749b18a
-  sdk/gradle.properties                                                  30850dd91d5f611e
+  sdk/gradle.properties                                                  a342a0acb57e5190
   sdk/gradlew                                                            a3648413b47ef77a
   sdk/gradlew.bat                                                        2209f919a22528af
   sdk/ktx/build.gradle.kts                                               0d9e3f6f1d5e70c9
@@ -124,20 +124,66 @@ files
   sdk/ktx/src/main/kotlin/io/github/slchy/glasses2grok/sdk/ktx/GlassesFlow.kt cf15edd71d7fad33
   sdk/ktx/src/test/kotlin/io/github/slchy/glasses2grok/sdk/ktx/GlassesFlowTest.kt 2ba7fe87c34cb684
   sdk/README.md                                                          9a41c583e0abdf67
-  sdk/sample/build.gradle.kts                                            2b37bef5ec0be5f5
-  sdk/sample/src/main/AndroidManifest.xml                                dcf6d0b2b2e98279
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/DashboardActivity.kt 0870443c3c7b4d6d
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/HighResPhoto.kt 9d26fcfd04c91946
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/MainActivity.kt 5137764e6c24541a
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/PcmPlayer.kt a7f35b204500989d
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/PhotoFsm.kt 5a629499ddbb44f0
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/PhotoJob.kt e9cb17b4137a396b
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/Tls.kt    51d0b206fd9b90ec
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/VoiceLink.kt 2192f6aa86433f43
-  sdk/sample/src/main/java/io/github/slchy/glasses2grok/sample/Wire.kt   1158497b771907f2
+  sdk/sample/build.gradle.kts                                            da328d2bfa4405ec
+  sdk/sample/src/main/AndroidManifest.xml                                a4be791430f7995e
+  sdk/sample/src/main/java/st/moe/mimoe/auth/MiAuthManager.kt            f74c44f337c529f3
+  sdk/sample/src/main/java/st/moe/mimoe/DashboardActivity.kt             5d3438b20ff53e9c
+  sdk/sample/src/main/java/st/moe/mimoe/HighResPhoto.kt                  061f12812abf88e9
+  sdk/sample/src/main/java/st/moe/mimoe/MainActivity.kt                  8c977ad2f73ea06d
+  sdk/sample/src/main/java/st/moe/mimoe/media/MediaSync.kt               fb62a865309f1c2f
+  sdk/sample/src/main/java/st/moe/mimoe/PcmPlayer.kt                     ea9d1ad693b1891b
+  sdk/sample/src/main/java/st/moe/mimoe/PhotoFsm.kt                      38d86162f4bf099a
+  sdk/sample/src/main/java/st/moe/mimoe/PhotoJob.kt                      f76252e1d0b586a8
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/BluetoothDiscoveryManager.kt 4bcbaa5cbe1678cd
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/CompanionLink.kt         fe19742e6f217c12
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesController.kt     224e232ffe26b795
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesService.kt        0d0db9b9c3cf59bf
+  sdk/sample/src/main/java/st/moe/mimoe/stream/Amf0.kt                   07fcf86a685993db
+  sdk/sample/src/main/java/st/moe/mimoe/stream/Flv.kt                    deb70d5a5ccb2679
+  sdk/sample/src/main/java/st/moe/mimoe/stream/LivePreview.kt            346c4cfaae88a187
+  sdk/sample/src/main/java/st/moe/mimoe/stream/RtmpServer.kt             32c9f1e3f74893d3
+  sdk/sample/src/main/java/st/moe/mimoe/Tls.kt                           17d6e11d77beb2ec
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/AnnouncementCard.kt 869fd9c8bae33448
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/DirectTokenSheet.kt d9ec58cafd34fc94
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/HardwareCapsule.kt f77dad3e9e2aa4f7
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/PetAuraVisualizer.kt 8a65e55023f4c985
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/XiaomiAuthSheet.kt c3d9ababbfc23fdd
+  sdk/sample/src/main/java/st/moe/mimoe/ui/PetMainActivity.kt            7a9faa8c68d9c35f
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/GalleryScreen.kt      503bd69f6e4a39c2
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/LiveStreamScreen.kt   d570d5de4e674710
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/PetHomeScreen.kt      d26b1a37e7062703
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/ProbeScreen.kt        15e810ebc5b78650
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/SettingsScreen.kt     a5e5e61bf9ccd260
+  sdk/sample/src/main/java/st/moe/mimoe/ui/state/PetUiState.kt           e202170ce99d696a
+  sdk/sample/src/main/java/st/moe/mimoe/ui/theme/PetTheme.kt             ecd53a80e04089f5
+  sdk/sample/src/main/java/st/moe/mimoe/VoiceLink.kt                     79297a77d7df6a52
+  sdk/sample/src/main/java/st/moe/mimoe/Wire.kt                          30f20b11465c6fd4
   sdk/sample/src/main/res/layout/activity_dashboard.xml                  62877d6035b31c25
   sdk/sample/src/main/res/layout/activity_main.xml                       928f05161757c12b
-  sdk/sample/src/test/java/io/github/slchy/glasses2grok/sample/PhotoFsmTest.kt 6d787b1840950cbd
+  sdk/sample/src/main/res/mipmap-anydpi-v26/ic_launcher.xml              983ee7edd52dd1b7
+  sdk/sample/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml        983ee7edd52dd1b7
+  sdk/sample/src/main/res/mipmap-hdpi/ic_launcher.png                    c2e7189fd24c7df9
+  sdk/sample/src/main/res/mipmap-hdpi/ic_launcher_foreground.png         c787521473c7e5e2
+  sdk/sample/src/main/res/mipmap-hdpi/ic_launcher_monochrome.png         6c8be8239ecbf796
+  sdk/sample/src/main/res/mipmap-hdpi/ic_launcher_round.png              c176ab4adac90904
+  sdk/sample/src/main/res/mipmap-mdpi/ic_launcher.png                    2dbeffac1eaef3b3
+  sdk/sample/src/main/res/mipmap-mdpi/ic_launcher_foreground.png         c0d48e0f5d2d3cd9
+  sdk/sample/src/main/res/mipmap-mdpi/ic_launcher_monochrome.png         c6a692557fc9dd0d
+  sdk/sample/src/main/res/mipmap-mdpi/ic_launcher_round.png              30555a4135b9eba8
+  sdk/sample/src/main/res/mipmap-xhdpi/ic_launcher.png                   feffb9b034cd23f9
+  sdk/sample/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png        b1b9c77dbcdc25c9
+  sdk/sample/src/main/res/mipmap-xhdpi/ic_launcher_monochrome.png        38420ea6363a481b
+  sdk/sample/src/main/res/mipmap-xhdpi/ic_launcher_round.png             da90c8efa8adcb66
+  sdk/sample/src/main/res/mipmap-xxhdpi/ic_launcher.png                  6b40ecc5a6beac9c
+  sdk/sample/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png       a365ad0e2f79062e
+  sdk/sample/src/main/res/mipmap-xxhdpi/ic_launcher_monochrome.png       b8a1abe8b0a89c50
+  sdk/sample/src/main/res/mipmap-xxhdpi/ic_launcher_round.png            dbc6e2468bbec636
+  sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher.png                 8a5d64e47d54760f
+  sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png      bc4b0ff708016941
+  sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher_monochrome.png      6ed6c0fda4a65cc5
+  sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png           b0b41cde73f89328
+  sdk/sample/src/main/res/values/colors.xml                              84745f293dcc72f7
+  sdk/sample/src/test/java/st/moe/mimoe/PhotoFsmTest.kt                  f6262735e8d2e73c
   sdk/settings.gradle.kts                                                78d9d2adf59ab1d8
   sdk/transport/build.gradle.kts                                         b947ffc88f9f2379
   sdk/transport/consumer-rules.pro                                       eb169144bff14335
@@ -169,7 +215,6 @@ hand-written
   docs/a5a5.en.md
   docs/a5a5.md
   docs/CAPABILITY-MATRIX.md
-  docs/CLOUD-ARCHITECTURE.md
   docs/FORMAL.en.md
   docs/FORMAL.md
   docs/SDK-ARCHITECTURE.md

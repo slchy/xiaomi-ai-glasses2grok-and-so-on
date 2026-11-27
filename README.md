@@ -37,7 +37,7 @@
     <td align="center"><b>伴随</b><br><sub>连接状态与一键连接</sub></td>
     <td align="center"><b>直播</b><br><sub>第一人称 RTMP 推流，可调清晰度与帧率</sub></td>
     <td align="center"><b>相册</b><br><sub>Wi-Fi Direct 高速同步照片、录像与录音</sub></td>
-    <td align="center"><b>设置</b><br><sub>配对凭据与云端语音通道（TLS）</sub></td>
+    <td align="center"><b>设置</b><br><sub>配对凭据与云端语音通道 (TLS)</sub></td>
     <td align="center"><b>探针</b><br><sub>协议探针面板：语音 / 手势 / 相册 / 网络命令调试</sub></td>
   </tr>
 </table>

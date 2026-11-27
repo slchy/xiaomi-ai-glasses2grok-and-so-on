@@ -1,6 +1,6 @@
 package st.moe.mimoe.ui.state
 
-import st.moe.mimoe.auth.MiAuthManager
+import st.moe.mimoe.auth.GlassesCredential
 import st.moe.mimoe.stream.PreviewState
 import java.io.File
 
@@ -45,8 +45,11 @@ data class MediaUiState(
 data class AuthUiState(
     val isLoggedIn: Boolean = false,
     val username: String? = null,
-    val devices: List<MiAuthManager.GlassesDeviceCredential> = emptyList(),
+    val devices: List<GlassesCredential> = emptyList(),
     val is2FaRequired: Boolean = false,
+    val challengeEmailAvailable: Boolean = false,
+    val challengeSmsAvailable: Boolean = false,
+    val challengeViaEmail: Boolean = false,
     val isLoading: Boolean = false,
     val error: String? = null
 )
@@ -71,13 +74,15 @@ data class BluetoothDeviceEntry(
  * 与眼镜凭据**分开**：`token` 是云端部署方用 `npm run pair -- new` 生成的，
  * 长度 ≥32 字节（hex ≥64 字符）；眼镜那 32 位 hex 会被云端启动即拒绝。
  * `caPem` 非空时只信它（等价证书 pinning），空则跟随 `assets/local-ca.pem`。
+ * `trustSystemCa` 只在没有自签 CA 时生效：显式允许回落到系统信任库。
  */
 data class CloudUiState(
     val host: String = "",
     val port: Int = 8766,
     val tls: Boolean = false,
     val token: String = "",
-    val caPem: String = ""
+    val caPem: String = "",
+    val trustSystemCa: Boolean = false
 ) {
     val configured: Boolean get() = host.isNotBlank()
 }
@@ -106,7 +111,8 @@ enum class ProbeAction(val group: String, val label: String) {
     WakeUp("语音", "id=10 拉起"),
 
     MusicSingle("手势", "单击=媒体"),
-    MusicDouble("手势", "双击=媒体"),    ShootMode("手势", "拍照模式"),
+    MusicDouble("手势", "双击=媒体"),
+    ShootMode("手势", "拍照模式"),
     RecordGesture("手势", "录像手势"),
     WakeOn("手势", "唤醒开"),
     WakeOff("手势", "唤醒关"),
@@ -131,6 +137,8 @@ data class PetUiState(
     val batteryPercent: Int? = null,
     val isCharging: Boolean = false,
     val isWearing: Boolean = false,
+    /** 佩戴状态是否已知：区分「未佩戴」与「设备还没上报过」 */
+    val wearKnown: Boolean = false,
     val keepConnected: Boolean = true,
     val cdmAssociated: Boolean = false,
 
@@ -146,6 +154,8 @@ data class PetUiState(
     val media: MediaUiState = MediaUiState(),
     val auth: AuthUiState = AuthUiState(),
     val cloud: CloudUiState = CloudUiState(),
+    /** 云端通道的人话状态（未配置 / 连接中… / 已连接（v2）/ 鉴权失败 / 已断开） */
+    val cloudStatus: String = "未配置",
 
     val txPackets: Long = 0,
     val rxPackets: Long = 0,

@@ -13,6 +13,7 @@ import androidx.annotation.RequiresApi
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -40,6 +41,7 @@ class MediaSync(private val context: Context) {
 
     private val manager = context.getSystemService(WifiP2pManager::class.java) ?: error("Wi-Fi Direct not supported")
     private val channel = manager.initialize(context, Looper.getMainLooper(), null)
+        ?: error("Wi-Fi Direct channel unavailable (check Wi-Fi/location permissions)")
 
     private suspend fun action(block: (WifiP2pManager.ActionListener) -> Unit) = suspendCancellableCoroutine { c ->
         block(object : WifiP2pManager.ActionListener {
@@ -94,7 +96,11 @@ class MediaSync(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, when {
                     isVideo -> Environment.DIRECTORY_MOVIES + "/XiaomiGlasses"
-                    isAudio -> Environment.DIRECTORY_RECORDINGS + "/XiaomiGlasses"
+                    isAudio -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Environment.DIRECTORY_RECORDINGS + "/XiaomiGlasses"
+                    } else {
+                        Environment.DIRECTORY_MUSIC + "/XiaomiGlasses"
+                    }
                     else -> Environment.DIRECTORY_PICTURES + "/XiaomiGlasses"
                 })
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -102,14 +108,19 @@ class MediaSync(private val context: Context) {
         }
 
         val itemUri = resolver.insert(uri, values) ?: return
-        resolver.openOutputStream(itemUri)?.use { out ->
-            input.copyTo(out)
-        }
+        try {
+            val out = resolver.openOutputStream(itemUri)
+                ?: throw IOException("openOutputStream returned null for $itemUri")
+            out.use { input.copyTo(it) }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            }
+        } catch (e: Exception) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw e
         }
     }
 
@@ -118,7 +129,15 @@ class MediaSync(private val context: Context) {
             connectTimeout = 5_000; readTimeout = 15_000
         }
 
-        fun getText(url: String) = get(url).run { try { inputStream.bufferedReader().readText() } finally { disconnect() } }
+        fun getText(url: String) = get(url).run {
+            try {
+                val code = responseCode
+                if (code !in 200..299) throw IOException("HTTP $code for $url")
+                inputStream.bufferedReader().readText()
+            } finally {
+                disconnect()
+            }
+        }
 
         /** GET /v1/filelists: JSON array of 参考实现. */
         fun listFiles(ip: String): List<RemoteFile> = parseList(getText("http://$ip:8080/v1/filelists"))
@@ -154,24 +173,32 @@ class MediaSync(private val context: Context) {
 
         /** Downloads to [dest] and verifies md5sum (when given). Throws on mismatch. */
         fun download(ip: String, file: RemoteFile, dest: File, progress: (Long) -> Unit) {
-            val connection = get("http://$ip:8080/v1/files/${file.url}")
-            val digest = MessageDigest.getInstance("MD5")
+            val url = "http://$ip:8080/v1/files/${file.url}"
+            val connection = get(url)
             try {
-                connection.inputStream.use { input ->
-                    dest.outputStream().use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        var total = 0L
-                        while (true) {
-                            val n = input.read(buffer); if (n < 0) break
-                            out.write(buffer, 0, n); digest.update(buffer, 0, n); total += n; progress(total)
+                val code = connection.responseCode
+                if (code !in 200..299) throw IOException("HTTP $code for $url")
+                val digest = MessageDigest.getInstance("MD5")
+                try {
+                    connection.inputStream.use { input ->
+                        dest.outputStream().use { out ->
+                            val buffer = ByteArray(64 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buffer); if (n < 0) break
+                                out.write(buffer, 0, n); digest.update(buffer, 0, n); total += n; progress(total)
+                            }
                         }
                     }
+                } catch (e: Exception) {
+                    dest.delete()
+                    throw e
+                }
+                val md5 = digest.digest().joinToString("") { "%02x".format(it) }
+                if (file.md5.isNotEmpty() && !file.md5.equals(md5, ignoreCase = true)) {
+                    dest.delete(); error("MD5 mismatch for ${file.name}: got $md5, expected ${file.md5}")
                 }
             } finally { connection.disconnect() }
-            val md5 = digest.digest().joinToString("") { "%02x".format(it) }
-            if (file.md5.isNotEmpty() && !file.md5.equals(md5, ignoreCase = true)) {
-                dest.delete(); error("MD5 mismatch for ${file.name}: got $md5, expected ${file.md5}")
-            }
         }
     }
 }

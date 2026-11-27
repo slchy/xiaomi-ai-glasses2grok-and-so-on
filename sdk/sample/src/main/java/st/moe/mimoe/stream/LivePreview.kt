@@ -38,11 +38,11 @@ class LivePreview(private val log: (String) -> Unit, private val onState: (Previ
 
     private fun update(f: (PreviewState) -> PreviewState) { state = f(state); onState(state) }
 
-    fun start() = synchronized(lock) {
+    fun start(): Boolean = synchronized(lock) {
         runCatching { server.start() }
             .onSuccess { update { PreviewState(listening = true) } }
             .onFailure { log("RTMP: cannot listen on :$PORT: ${it.message}"); update { s -> s.copy(error = "Port $PORT: ${it.message}") } }
-        Unit
+            .isSuccess
     }
 
     fun stop() = synchronized(lock) {
@@ -122,8 +122,15 @@ class LivePreview(private val log: (String) -> Unit, private val onState: (Previ
             val buf = Flv.annexB(frame.data, cfg.lengthSize)
             val index = c.dequeueInputBuffer(20_000)
             if (index >= 0) {
-                c.getInputBuffer(index)!!.apply { clear(); put(buf) }
-                c.queueInputBuffer(index, 0, buf.size, timestamp * 1000, if (frame.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                val inputBuf = c.getInputBuffer(index)
+                if (inputBuf == null || buf.size > inputBuf.capacity()) {
+                    log("Preview: dropped ${buf.size} B frame (input buffer ${inputBuf?.capacity() ?: 0} B)")
+                    c.queueInputBuffer(index, 0, 0, timestamp * 1000, 0)
+                } else {
+                    inputBuf.clear()
+                    inputBuf.put(buf)
+                    c.queueInputBuffer(index, 0, buf.size, timestamp * 1000, if (frame.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                }
             }
             drain(c)
         } catch (e: Exception) {

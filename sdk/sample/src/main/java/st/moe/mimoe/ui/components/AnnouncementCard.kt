@@ -6,19 +6,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import st.moe.mimoe.ui.state.OfflineAnnouncement
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun AnnouncementCard(
     announcement: OfflineAnnouncement,
     modifier: Modifier = Modifier
 ) {
-    val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(announcement.timestamp))
+    // 时间戳不变时不要每次重组都新建一遍 SimpleDateFormat
+    val time = remember(announcement.timestamp) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(announcement.timestamp))
+    }
     Card(
         modifier = modifier
             .fillMaxWidth()

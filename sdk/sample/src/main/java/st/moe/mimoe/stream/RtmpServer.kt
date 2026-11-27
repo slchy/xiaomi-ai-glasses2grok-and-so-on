@@ -135,7 +135,7 @@ class RtmpServer(private val port: Int, private val listener: Listener) {
             c.received += n
             if (c.received >= c.length) {
                 c.received = 0; c.payload = null
-                message(c.type, c.streamId, c.timestamp, payload)
+                message(c.type, c.timestamp, payload)
             }
             if (ackWindow > 0 && counting.count - lastAck >= ackWindow) {
                 lastAck = counting.count
@@ -143,7 +143,7 @@ class RtmpServer(private val port: Int, private val listener: Listener) {
             }
         }
 
-        private fun message(type: Int, streamId: Int, timestamp: Long, data: ByteArray) {
+        private fun message(type: Int, timestamp: Long, data: ByteArray) {
             when (type) {
                 1 -> inChunk = (be32(data) and 0x7fffffff).toInt().coerceIn(1, 16 shl 20)
                 5 -> ackWindow = be32(data)

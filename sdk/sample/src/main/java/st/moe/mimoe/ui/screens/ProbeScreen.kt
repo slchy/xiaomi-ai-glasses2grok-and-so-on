@@ -3,7 +3,9 @@ package st.moe.mimoe.ui.screens
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
@@ -112,7 +114,7 @@ fun ProbeScreen(
             item(key = "logs") {
                 Column(modifier = Modifier.padding(top = 10.dp)) {
                     Text(
-                        text = "最近 8 条（完整日志去「设置 → 链路诊断」或点右上角复制）",
+                        text = "最近 40 条（完整日志去「设置 → 链路诊断」或点右上角复制）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -125,8 +127,11 @@ fun ProbeScreen(
                         color = Color.Black
                     ) {
                         Text(
-                            text = state.logs.takeLast(8).joinToString("\n"),
-                            modifier = Modifier.padding(10.dp),
+                            text = state.logs.takeLast(40).joinToString("\n").ifBlank { "暂无日志" },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp),
                             color = Color.Green,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace

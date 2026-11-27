@@ -1,7 +1,6 @@
 package st.moe.mimoe.auth
 
 import android.content.SharedPreferences
-import android.util.Base64
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -9,392 +8,665 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
-import org.json.JSONObject
-import java.security.MessageDigest
+import st.moe.mimoe.auth.MiniJson.arr
+import st.moe.mimoe.auth.MiniJson.boolOrNull
+import st.moe.mimoe.auth.MiniJson.intOrNull
+import st.moe.mimoe.auth.MiniJson.longOrNull
+import st.moe.mimoe.auth.MiniJson.obj
+import st.moe.mimoe.auth.MiniJson.str
+import java.io.IOException
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-/**
- * 账号授权与已绑定眼镜密钥查询客户端。
- * 遵循标准 Web 协议交互实现，不依赖参考实现客户端协议分析代码。
- */
-class MiAuthManager(private val preferences: SharedPreferences) {
+data class Auth(
+    val userId: String,
+    val cUserId: String,
+    val ssecurity: String,
+    val serviceToken: String,
+) {
+    override fun toString(): String =
+        "Auth(userId=$userId, cUserId=$cUserId, ssecurity=${MiCloudCrypto.redactSecret(ssecurity)}, serviceToken=${MiCloudCrypto.redactSecret(serviceToken)})"
+}
 
-    data class SessionTokens(
-        val accountId: String,
-        val cUserId: String,
-        val securityKey: String,
-        val serviceToken: String
-    )
+data class GlassesCredential(
+    val did: String,
+    val model: String,
+    val name: String,
+    val mac: String,
+    val tokenKey: ByteArray, // 期望 16 字节
+    val irKey: ByteArray,
+) {
+    val hasValidToken: Boolean get() = tokenKey.size == 16
+    val tokenHex: String get() = if (tokenKey.size == 16) MiCloudCrypto.bytesToHexLower(tokenKey) else ""
 
-    data class GlassesDeviceCredential(
-        val deviceId: String,
-        val deviceName: String,
-        val macAddress: String,
-        val tokenHex: String,
-        val model: String
-    )
-
-    sealed interface AuthStep {
-        data class Completed(val credentials: List<GlassesDeviceCredential>) : AuthStep
-        data class ChallengeRequired(val smsAvailable: Boolean, val emailAvailable: Boolean) : AuthStep
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is GlassesCredential) return false
+        return did == other.did &&
+            model == other.model &&
+            name == other.name &&
+            mac == other.mac &&
+            tokenKey.contentEquals(other.tokenKey) &&
+            irKey.contentEquals(other.irKey)
     }
 
-    class AuthException(message: String) : Exception(message)
+    override fun hashCode(): Int {
+        var result = did.hashCode()
+        result = 31 * result + model.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + mac.hashCode()
+        result = 31 * result + tokenKey.contentHashCode()
+        result = 31 * result + irKey.contentHashCode()
+        return result
+    }
 
-    private val pseudoDeviceId: String = preferences.getString(PREF_DEVICE_ID, null)
-        ?: buildRandomIdentifier().also { preferences.edit().putString(PREF_DEVICE_ID, it).apply() }
+    override fun toString(): String =
+        "GlassesCredential(did=$did, model=$model, name=$name, mac=$mac, tokenKey=${MiCloudCrypto.redactSecret(tokenHex)}, irKeyLen=${irKey.size})"
+}
 
-    private val cookieStore = PersistentCookieJar()
+sealed interface LoginResult {
+    data class Done(val auth: Auth) : LoginResult
+    data class NeedsCode(val email: Boolean, val sms: Boolean) : LoginResult
+}
 
-    private val httpClient = OkHttpClient.Builder()
-        .cookieJar(cookieStore)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .addInterceptor { chain ->
-            val userAgent = "Android-7.1.1-1.0.0-APP/xiaomi.smarthome-$pseudoDeviceId"
-            val request = chain.request().newBuilder().header("User-Agent", userAgent).build()
-            chain.proceed(request)
-        }
-        .build()
+enum class AuthErrorKind {
+    AUTH_REJECTED,
+    CHALLENGE_REQUIRED,
+    NETWORK,
+    DECRYPT_FAILED,
+    NO_DEVICE,
+}
 
-    private var activeChallengeUrl: String? = null
+class AuthException(
+    val kind: AuthErrorKind,
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
 
-    /**
-     * 提交账号与密码进行登录。若触发安全挑战则返回 ChallengeRequired。
-     */
-    fun authenticate(account: String, secret: String): AuthStep {
+internal interface AuthStore {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String)
+    fun remove(key: String)
+}
+
+private class SharedPreferencesAuthStore(private val prefs: SharedPreferences) : AuthStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+
+    override fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+}
+
+/**
+ * 账号登录与云端已绑定设备查询客户端。
+ *
+ * 登录流程走账号服务的 Web 接口契约；设备列表接口使用 RC4 签名请求。
+ * Cookie 持久化在独立的存储层中，设备标识与 Cookie 分离保存，登出只清 Cookie。
+ */
+class MiAuthManager internal constructor(
+    private val store: AuthStore,
+    private val accountOrigin: String = ACCOUNT_ORIGIN,
+    private val iotOrigin: String = IOT_ORIGIN,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val random: SecureRandom = SecureRandom(),
+) {
+
+    constructor(preferences: SharedPreferences) : this(SharedPreferencesAuthStore(preferences))
+
+    private val deviceId: String = resolveDeviceId(store, random)
+
+    private val userAgent: String =
+        "Android-7.1.1-1.0.0-ONEPLUS A3010-136-${deviceId} APP/xiaomi.smarthome APPV/62830"
+
+    private val cookieStore: PersistentXiaomiCookieJar =
+        PersistentXiaomiCookieJar(store, clockMs, accountOrigin.toHttpUrl().host, deviceId)
+
+    private val accountClient: OkHttpClient = createHttpClient(cookieStore, userAgent)
+
+    private val iotClient: OkHttpClient = createHttpClient(CookieJar.NO_COOKIES, userAgent)
+
+    @Volatile
+    private var pendingChallengeContext: String? = null
+
+    fun login(account: String, password: String): LoginResult {
         val handshake = initiateServiceLogin()
-        if (handshake.has("ssecurity") && handshake.has("location")) {
-            val tokens = exchangeTokens(handshake)
-            return AuthStep.Completed(queryBoundGlasses(tokens))
+        if (handshake.str("ssecurity").isNotEmpty() && handshake.str("location").isNotEmpty()) {
+            pendingChallengeContext = null
+            return LoginResult.Done(completeLogin(handshake))
         }
 
-        if (account.isBlank() || secret.isEmpty()) {
-            throw AuthException("账号或密码不能为空")
+        if (account.isBlank() || password.isEmpty()) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, "账号或密码不能为空")
         }
 
-        val passwordDigest = computeHexDigest("MD5", secret.toByteArray(Charsets.UTF_8)).uppercase()
         val form = FormBody.Builder()
-            .add("sid", SERVICE_ID)
+            .add("sid", SID)
             .add("user", account.trim())
-            .add("hash", passwordDigest)
-            .add("callback", handshake.optString("callback"))
-            .add("qs", handshake.optString("qs"))
-            .add("_sign", handshake.optString("_sign"))
+            .add("hash", MiCloudCrypto.md5HexUpper(password))
+            .add("callback", handshake.str("callback"))
+            .add("qs", handshake.str("qs"))
+            .add("_sign", handshake.str("_sign"))
             .add("_json", "true")
             .build()
 
-        val endpoint = "$PASSPORT_ORIGIN/pass/serviceLoginAuth2".toHttpUrl()
-        val response = executePostJson(endpoint, form)
+        val response = parseJson(executeAccountPost("$accountOrigin/pass/serviceLoginAuth2".toHttpUrl(), form))
 
-        val challenge = response.optString("notificationUrl")
-        if (challenge.isNotEmpty()) {
-            return prepareChallenge(challenge)
+        val notificationUrl = response.str("notificationUrl")
+        if (notificationUrl.isNotEmpty()) {
+            return prepareChallenge(notificationUrl)
         }
 
-        if (!response.has("ssecurity")) {
-            val desc = response.optString("desc", response.toString())
-            throw AuthException("登录鉴权未通过: $desc")
+        val code = response.intOrNull("code")
+        if (response.str("ssecurity").isEmpty() ||
+            response.str("location").isEmpty() ||
+            (code != null && code != 0)
+        ) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, response.str("desc").ifEmpty { "登录未通过" })
         }
 
-        val tokens = exchangeTokens(response)
-        return AuthStep.Completed(queryBoundGlasses(tokens))
+        pendingChallengeContext = null
+        return LoginResult.Done(completeLogin(response))
     }
 
-    /**
-     * 发送二次验证码（短信或邮件）。
-     */
-    fun requestChallengeCode(viaEmail: Boolean = false) {
-        val challenge = activeChallengeUrl ?: throw AuthException("当前无挂起的安全挑战")
+    fun requestChallengeCode(viaEmail: Boolean) {
+        val context = pendingChallengeContext
+            ?: throw AuthException(AuthErrorKind.CHALLENGE_REQUIRED, "当前无挂起的二次验证")
+
         val channel = if (viaEmail) "Email" else "Phone"
-        val endpoint = challenge.toHttpUrl().newBuilder().encodedPath("/identity/auth/send${channel}Ticket").build()
+        val url = identityUrl("/identity/auth/send${channel}Ticket", context)
 
         val form = FormBody.Builder()
             .add("retry", "0")
             .add("icode", "")
             .add("_json", "true")
-            .add("ick", cookieStore.readCookie("identity_session"))
+            .add("ick", cookieStore.readAnyCookie("identity_session"))
             .build()
 
-        val response = executePostJson(endpoint, form)
-        if (response.optInt("code", -1) != 0) {
-            throw AuthException("发送验证码失败: ${response.optString("desc", response.toString())}")
+        val response = parseJson(executeAccountPost(url, form))
+        val code = response.intOrNull("code")
+        if (code != null && code != 0) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, "发送验证码失败：${response.str("desc")}")
         }
     }
 
-    /**
-     * 验证挑战码并完成登录流程。
-     */
-    fun submitChallengeCode(code: String, viaEmail: Boolean = false): List<GlassesDeviceCredential> {
-        val challenge = activeChallengeUrl ?: throw AuthException("当前无挂起的安全挑战")
-        val channel = if (viaEmail) "Email" else "Phone"
-        val flagValue = if (viaEmail) "8" else "4"
+    fun verifyChallengeCode(code: String, viaEmail: Boolean): Auth {
+        val context = pendingChallengeContext
+            ?: throw AuthException(AuthErrorKind.CHALLENGE_REQUIRED, "当前无挂起的二次验证")
 
-        val endpoint = challenge.toHttpUrl().newBuilder()
-            .encodedPath("/identity/auth/verify$channel")
-            .addQueryParameter("_flag", flagValue)
-            .addQueryParameter("_json", "true")
-            .build()
+        val channel = if (viaEmail) "Email" else "Phone"
+        val flag = if (viaEmail) "8" else "4"
+        val url = identityUrl(
+            "/identity/auth/verify$channel",
+            context,
+            extraParams = linkedMapOf("_flag" to flag, "_json" to "true"),
+        )
 
         val form = FormBody.Builder()
-            .add("_flag", flagValue)
+            .add("_flag", flag)
             .add("ticket", code.trim())
             .add("trust", "true")
             .add("_json", "true")
-            .add("ick", cookieStore.readCookie("identity_session"))
+            .add("ick", cookieStore.readAnyCookie("identity_session"))
             .build()
 
-        val response = executePostJson(endpoint, form)
-        val targetLocation = response.optString("location")
-        if (response.optInt("code", -1) != 0 || targetLocation.isEmpty()) {
-            throw AuthException("安全凭证验证未通过")
+        val response = parseJson(executeAccountPost(url, form))
+        val location = response.str("location")
+        val resultCode = response.intOrNull("code")
+        if ((resultCode != null && resultCode != 0) || location.isEmpty()) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, response.str("desc").ifEmpty { "验证码校验失败" })
         }
 
-        executeGet(targetLocation.toHttpUrl()).close()
-        activeChallengeUrl = null
+        val resolved = accountOrigin.toHttpUrl().resolve(location)
+            ?: throw AuthException(AuthErrorKind.AUTH_REJECTED, "验证跳转地址无效")
+        consumeGet(resolved)
+        pendingChallengeContext = null
 
-        val secondaryLogin = initiateServiceLogin()
-        if (!secondaryLogin.has("ssecurity")) {
-            throw AuthException("挑战后获取凭证失败")
+        val secondary = initiateServiceLogin()
+        if (secondary.str("ssecurity").isEmpty() || secondary.str("location").isEmpty()) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, "验证通过后未能获取登录会话")
         }
-
-        val tokens = exchangeTokens(secondaryLogin)
-        return queryBoundGlasses(tokens)
+        return completeLogin(secondary)
     }
 
     /**
-     * 查询账号下绑定的智能眼镜并提取硬件加密 Token。
+     * 二次验证（identity）接口的公共查询参数。
+     *
+     * `sid` 与 `context` 必须来自真实的挂起会话，缺一不可；`extraParams` 用于追加
+     * 各端点专有的参数（如 `_flag`）。
      */
-    fun queryBoundGlasses(tokens: SessionTokens): List<GlassesDeviceCredential> {
-        val payload = """{"model":"","page_size":100,"status":1}"""
-        val response = executeSignedRequest(tokens, GLASSES_LIST_PATH, payload)
-
-        if (response.optInt("code", 0) != 0) {
-            throw AuthException("设备列表查询失败: ${response.optString("message")}")
+    private fun identityUrl(
+        path: String,
+        context: String,
+        extraParams: Map<String, String> = emptyMap(),
+    ): HttpUrl {
+        val builder = "$accountOrigin$path".toHttpUrl().newBuilder()
+        for ((key, value) in extraParams) {
+            builder.addQueryParameter(key, value)
         }
+        return builder
+            .addQueryParameter("_dc", clockMs().toString())
+            .addQueryParameter("sid", SID)
+            .addQueryParameter("context", context)
+            .addQueryParameter("mask", "0")
+            .addQueryParameter("_locale", "en_US")
+            .build()
+    }
 
-        val container = response.optJSONObject("result") ?: response.optJSONObject("data")
-        val deviceArray = container?.optJSONArray("list") ?: return emptyList()
+    fun fetchGlasses(auth: Auth, offsetMs: Long = 0L): List<GlassesCredential> {
+        val randomBytes = ByteArray(8).also { random.nextBytes(it) }
+        val nonce = MiCloudCrypto.buildNonce(randomBytes, clockMs(), offsetMs)
+        val signed = MiCloudCrypto.buildSignedForm(
+            method = "POST",
+            path = LIST_PATH,
+            rawParams = mapOf("data" to LIST_PAYLOAD),
+            ssecurityB64 = auth.ssecurity,
+            nonce = nonce,
+        )
 
-        val output = mutableListOf<GlassesDeviceCredential>()
-        for (i in 0 until deviceArray.length()) {
-            val item = deviceArray.getJSONObject(i)
-            val detail = item.optJSONObject("detail") ?: JSONObject()
-            val tokenHex = detail.optString("encrypt_key")
-            val mac = detail.optString("mac")
-            val name = item.optString("name").ifEmpty { "Xiaomi AI Glasses" }
-            val model = item.optString("model")
-            val did = item.optString("sid")
-
-            if (tokenHex.isNotEmpty() || model.contains("glasses", ignoreCase = true)) {
-                output.add(
-                    GlassesDeviceCredential(
-                        deviceId = did,
-                        deviceName = name,
-                        macAddress = mac,
-                        tokenHex = tokenHex,
-                        model = model
-                    )
-                )
-            }
+        val formBuilder = FormBody.Builder()
+        for ((key, value) in signed.formFields) {
+            formBuilder.add(key, value)
         }
-        return output
-    }
-
-    private fun initiateServiceLogin(): JSONObject {
-        val url = "$PASSPORT_ORIGIN/pass/serviceLogin".toHttpUrl().newBuilder()
-            .addQueryParameter("sid", SERVICE_ID)
-            .addQueryParameter("_json", "true")
-            .build()
-        return executeGetJson(url)
-    }
-
-    private fun prepareChallenge(url: String): AuthStep.ChallengeRequired {
-        val htmlContent = executeGet(url.toHttpUrl()).body?.string().orEmpty()
-        val supportsEmail = htmlContent.contains("sendEmailTicket")
-        val supportsSms = htmlContent.contains("sendPhoneTicket")
-        activeChallengeUrl = url
-        return AuthStep.ChallengeRequired(smsAvailable = supportsSms, emailAvailable = supportsEmail)
-    }
-
-    private fun exchangeTokens(response: JSONObject): SessionTokens {
-        val locationUrl = response.getString("location")
-        executeGet(locationUrl.toHttpUrl()).close()
-
-        val securityKey = response.getString("ssecurity")
-        val userId = response.optString("userId").ifEmpty { cookieStore.readCookie("userId") }
-        val cUserId = response.optString("cUserId").ifEmpty { cookieStore.readCookie("cUserId") }
-        val serviceToken = cookieStore.readCookie("serviceToken")
-
-        return SessionTokens(
-            accountId = userId,
-            cUserId = cUserId,
-            securityKey = securityKey,
-            serviceToken = serviceToken
-        )
-    }
-
-    private fun executeSignedRequest(tokens: SessionTokens, path: String, payload: String): JSONObject {
-        val randomNonce = ByteArray(8).also { SecureRandom().nextBytes(it) }
-        val epochMinutes = (System.currentTimeMillis() / 60000).toInt()
-        val timeNonce = byteArrayOf(
-            (epochMinutes shr 24).toByte(),
-            (epochMinutes shr 16).toByte(),
-            (epochMinutes shr 8).toByte(),
-            epochMinutes.toByte()
-        )
-        val nonceRaw = randomNonce + timeNonce
-
-        val securityBytes = Base64.decode(tokens.securityKey, Base64.DEFAULT)
-        val signedNonce = computeHash("SHA-256", securityBytes + nonceRaw)
-        val cipherKey = computeHash("SHA-256", signedNonce)
-
-        val cipher = Arc4StreamCipher(cipherKey)
-        val encryptedPayload = cipher.process(payload.toByteArray(Charsets.UTF_8))
-        val payloadBase64 = Base64.encodeToString(encryptedPayload, Base64.NO_WRAP)
-
-        val form = FormBody.Builder().add("data", payloadBase64).build()
-        val paramMap = mapOf("data" to payloadBase64)
-
-        val signatureBytes = computeRequestSignature("POST", path, paramMap, Base64.encodeToString(signedNonce, Base64.NO_WRAP))
-        val signatureBase64 = Base64.encodeToString(signatureBytes, Base64.NO_WRAP)
-
-        val targetUrl = (IOT_SERVICE_ORIGIN + path).toHttpUrl().newBuilder()
-            .addQueryParameter("_nonce", Base64.encodeToString(nonceRaw, Base64.NO_WRAP))
-            .addQueryParameter("signature", signatureBase64)
-            .build()
 
         val request = Request.Builder()
-            .url(targetUrl)
-            .post(form)
-            .header("Cookie", "userId=${tokens.accountId}; cUserId=${tokens.cUserId}; serviceToken=${tokens.serviceToken}")
-            .header("X-XIAOMI-PROTOC-FLAG", "1")
+            .url("$iotOrigin$LIST_PATH".toHttpUrl())
+            .header(
+                "Cookie",
+                "serviceToken=${auth.serviceToken}; userId=${auth.userId}; cUserId=${auth.cUserId}; " +
+                    "auth_key=$AUTH_KEY_COOKIE; locale=$DEFAULT_LOCALE",
+            )
+            .post(formBuilder.build())
             .build()
 
-        val httpResponse = httpClient.newCall(request).execute()
-        val responseBytes = httpResponse.body?.bytes() ?: byteArrayOf()
-        if (!httpResponse.isSuccessful) {
-            throw AuthException("接口请求失败 HTTP ${httpResponse.code}")
+        val rawBody = try {
+            iotClient.newCall(request).execute().use { response ->
+                when {
+                    response.code == 401 || response.code == 403 ->
+                        throw AuthException(AuthErrorKind.AUTH_REJECTED, "云端鉴权已失效（HTTP ${response.code}）")
+                    !response.isSuccessful ->
+                        throw AuthException(AuthErrorKind.NETWORK, "设备列表接口异常（HTTP ${response.code}）")
+                    else -> response.body?.bytes() ?: ByteArray(0)
+                }
+            }
+        } catch (e: IOException) {
+            throw networkFailure(e)
         }
 
-        val decryptedText = cipher.process(responseBytes).toString(Charsets.UTF_8)
-        return JSONObject(decryptedText)
-    }
-
-    private fun computeRequestSignature(method: String, path: String, params: Map<String, String>, nonceB64: String): ByteArray {
-        val sortedParams = params.toSortedMap().map { (k, v) -> "$k=$v" }
-        val rawSignatureString = (listOf(method.uppercase(), path) + sortedParams + nonceB64).joinToString("&")
-        return computeHash("SHA-1", rawSignatureString.toByteArray(Charsets.UTF_8))
-    }
-
-    private fun executeGet(url: HttpUrl): Response = httpClient.newCall(Request.Builder().url(url).get().build()).execute()
-
-    private fun executeGetJson(url: HttpUrl): JSONObject = stripSecurityPrefix(executeGet(url).body?.string().orEmpty())
-
-    private fun executePostJson(url: HttpUrl, form: FormBody): JSONObject {
-        val response = httpClient.newCall(Request.Builder().url(url).post(form).build()).execute()
-        return stripSecurityPrefix(response.body?.string().orEmpty())
-    }
-
-    private fun stripSecurityPrefix(rawJson: String): JSONObject {
-        val clean = if (rawJson.startsWith("&&&START&&&")) {
-            rawJson.substring("&&&START&&&".length).trim()
-        } else {
-            rawJson.trim()
+        val json = try {
+            val plaintext = MiCloudCrypto.decryptResponse(signed.signedKey, String(rawBody, Charsets.UTF_8))
+            MiniJson.parseObject(plaintext)
+        } catch (e: IllegalArgumentException) {
+            throw AuthException(AuthErrorKind.DECRYPT_FAILED, "设备列表响应解密失败（未重试）", e)
         }
-        return JSONObject(clean)
+
+        val code = json.intOrNull("code")
+        if (code != null && code != 0) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, "设备列表查询失败：${json.str("message")}")
+        }
+
+        val container = json.obj("result") ?: json.obj("data")
+        val items = container?.arr("list") ?: return emptyList()
+
+        val credentials = ArrayList<GlassesCredential>(items.size)
+        for (item in items) {
+            if (item !is Map<*, *>) continue
+            @Suppress("UNCHECKED_CAST")
+            val entry = item as Map<String, Any?>
+            val detail = entry.obj("detail") ?: emptyMap()
+            credentials.add(
+                GlassesCredential(
+                    did = entry.str("sid"),
+                    model = entry.str("model"),
+                    name = entry.str("name"),
+                    mac = detail.str("mac"),
+                    tokenKey = MiCloudCrypto.decodeEncryptKey(detail.str("encrypt_key")),
+                    irKey = MiCloudCrypto.decodeOptionalBase64(detail.str("irq_key")),
+                ),
+            )
+        }
+        return credentials
     }
 
-    private fun computeHash(algorithm: String, data: ByteArray): ByteArray =
-        MessageDigest.getInstance(algorithm).digest(data)
+    fun logout() {
+        cookieStore.clear()
+        pendingChallengeContext = null
+    }
 
-    private fun computeHexDigest(algorithm: String, data: ByteArray): String =
-        computeHash(algorithm, data).joinToString("") { "%02x".format(it) }
+    private fun initiateServiceLogin(): Map<String, Any?> {
+        val url = "$accountOrigin/pass/serviceLogin".toHttpUrl().newBuilder()
+            .addQueryParameter("sid", SID)
+            .addQueryParameter("_json", "true")
+            .build()
+        return parseJson(executeGetText(url))
+    }
 
-    private fun buildRandomIdentifier(): String {
-        val alphabet = "0123456789ABCDEF"
-        val rnd = SecureRandom()
-        return (1..16).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+    private fun completeLogin(session: Map<String, Any?>): Auth {
+        val location = session.str("location")
+        val resolved = accountOrigin.toHttpUrl().resolve(location)
+            ?: throw AuthException(AuthErrorKind.AUTH_REJECTED, "登录跳转地址无效")
+        // 跳转终点可能落在非 xiaomi.com 域（如 sts 侧），这些 cookie 会进内存，但不会落盘
+        val redirectCookies = consumeGetCollectingCookies(resolved)
+
+        val ssecurity = session.str("ssecurity")
+        val userId = session.str("userId").ifEmpty { cookieStore.readXiaomiCookie("userId") }
+        val cUserId = session.str("cUserId").ifEmpty { cookieStore.readXiaomiCookie("cUserId") }
+        val serviceToken = cookieStore.readXiaomiCookie("serviceToken")
+            .ifEmpty { redirectCookies.firstOrNull { it.name == "serviceToken" }?.value.orEmpty() }
+        if (ssecurity.isEmpty() || userId.isEmpty() || cUserId.isEmpty() || serviceToken.isEmpty()) {
+            throw AuthException(
+                AuthErrorKind.AUTH_REJECTED,
+                "登录未获得完整会话凭据（缺少 serviceToken 或账号标识）",
+            )
+        }
+        return Auth(userId = userId, cUserId = cUserId, ssecurity = ssecurity, serviceToken = serviceToken)
+    }
+
+    private fun prepareChallenge(notificationUrl: String): LoginResult.NeedsCode {
+        val resolved = accountOrigin.toHttpUrl().resolve(notificationUrl)
+            ?: throw AuthException(AuthErrorKind.AUTH_REJECTED, "二次验证地址无效")
+        val context = resolved.queryParameter("context").orEmpty()
+        consumeGet(resolved)
+
+        val listUrl = "$accountOrigin/identity/list".toHttpUrl().newBuilder()
+            .addQueryParameter("sid", SID)
+            .addQueryParameter("supportedMask", "0")
+            .addQueryParameter("context", context)
+            .build()
+        val json = parseJson(executeGetText(listUrl))
+
+        val options = json.arr("options").orEmpty().mapNotNull { option ->
+            when (option) {
+                is Number -> option.toInt()
+                is String -> option.toIntOrNull()
+                else -> null
+            }
+        }.toSet()
+        val flag = json.intOrNull("flag") ?: 0
+        val email = options.contains(8) || (flag and 8) != 0
+        // 服务端未给出任何明确通道时按短信通道处理，与 "4 in methods || 8 !in methods" 一致。
+        val sms = options.contains(4) || (flag and 4) != 0 || !email
+
+        pendingChallengeContext = context
+        return LoginResult.NeedsCode(email = email, sms = sms)
+    }
+
+    private fun parseJson(raw: String): Map<String, Any?> {
+        val cleaned = MiCloudCrypto.stripJsonPrefix(raw, JSON_PREFIX)
+        return try {
+            MiniJson.parseObject(cleaned)
+        } catch (e: IllegalArgumentException) {
+            throw AuthException(AuthErrorKind.AUTH_REJECTED, "服务端返回数据格式异常", e)
+        }
+    }
+
+    private fun executeGetText(url: HttpUrl): String {
+        val request = Request.Builder().url(url).get().build()
+        return try {
+            accountClient.newCall(request).execute().use { response ->
+                if (response.code >= 500) throw serviceUnavailable(response.code)
+                response.body?.string().orEmpty()
+            }
+        } catch (e: IOException) {
+            throw networkFailure(e)
+        }
+    }
+
+    private fun consumeGet(url: HttpUrl) {
+        consumeGetCollectingCookies(url)
     }
 
     /**
-     * RC4 流式加解密，初始化时丢弃前 1024 字节以增强抗相关性（同 WSecurity 规范）。
+     * GET 一次，并沿 `priorResponse` 链收集本次跳转落下的 `Set-Cookie`。
+     *
+     * 返回的 cookie 供调用方当场读作兜底；[PersistentXiaomiCookieJar] 也会把它们收进内存，
+     * 但落盘仍然只认 `xiaomi.com` 域（见 `isAllowedDomain`）。
      */
-    class Arc4StreamCipher(key: ByteArray) {
-        private val state = IntArray(256) { it }
-        private var x = 0
-        private var y = 0
-
-        init {
-            var j = 0
-            for (i in 0 until 256) {
-                j = (j + state[i] + (key[i % key.size].toInt() and 0xFF)) and 0xFF
-                val tmp = state[i]
-                state[i] = state[j]
-                state[j] = tmp
+    private fun consumeGetCollectingCookies(url: HttpUrl): List<Cookie> {
+        val request = Request.Builder().url(url).get().build()
+        return try {
+            accountClient.newCall(request).execute().use { response ->
+                if (response.code >= 500) throw serviceUnavailable(response.code)
+                generateSequence(response) { it.priorResponse }
+                    .flatMap { Cookie.parseAll(it.request.url, it.headers) }
+                    .toList()
             }
-            // 丢弃前 1024 字节 keystream
-            process(ByteArray(1024))
-        }
-
-        fun process(input: ByteArray): ByteArray {
-            val output = ByteArray(input.size)
-            for (index in input.indices) {
-                x = (x + 1) and 0xFF
-                y = (y + state[x]) and 0xFF
-                val tmp = state[x]
-                state[x] = state[y]
-                state[y] = tmp
-                val keyByte = state[(state[x] + state[y]) and 0xFF]
-                output[index] = (input[index].toInt() xor keyByte).toByte()
-            }
-            return output
+        } catch (e: IOException) {
+            throw networkFailure(e)
         }
     }
 
-    private inner class PersistentCookieJar : CookieJar {
-        private val cookies = mutableListOf<Cookie>()
-
-        init {
-            preferences.getString(PREF_SAVED_COOKIES, null)?.split(";")?.forEach { token ->
-                val parts = token.split("=", limit = 2)
-                if (parts.size == 2) {
-                    cookies.add(
-                        Cookie.Builder()
-                            .domain("xiaomi.com")
-                            .path("/")
-                            .name(parts[0].trim())
-                            .value(parts[1].trim())
-                            .build()
-                    )
-                }
+    private fun executeAccountPost(url: HttpUrl, form: FormBody): String {
+        val request = Request.Builder().url(url).post(form).build()
+        return try {
+            accountClient.newCall(request).execute().use { response ->
+                if (response.code >= 500) throw serviceUnavailable(response.code)
+                response.body?.string().orEmpty()
             }
-        }
-
-        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) { cookies.toList() }
-
-        override fun saveFromResponse(url: HttpUrl, newCookies: List<Cookie>) = synchronized(cookies) {
-            cookies.removeAll { existing -> newCookies.any { it.name == existing.name } }
-            cookies.addAll(newCookies)
-            preferences.edit().putString(
-                PREF_SAVED_COOKIES,
-                cookies.joinToString(";") { "${it.name}=${it.value}" }
-            ).apply()
-        }
-
-        fun readCookie(name: String): String = synchronized(cookies) {
-            cookies.find { it.name == name }?.value.orEmpty()
+        } catch (e: IOException) {
+            throw networkFailure(e)
         }
     }
+
+    private fun serviceUnavailable(code: Int): AuthException =
+        AuthException(AuthErrorKind.NETWORK, "账号服务暂时不可用（HTTP $code）")
+
+    private fun networkFailure(cause: IOException): AuthException =
+        AuthException(AuthErrorKind.NETWORK, "网络请求失败：${cause.message}", cause)
 
     companion object {
-        const val SERVICE_ID = "health-glasses"
-        const val IOT_SERVICE_ORIGIN = "https://hlth.io.mi.com"
-        const val GLASSES_LIST_PATH = "/glasses/source/get_source_list"
-        private const val PASSPORT_ORIGIN = "https://account.xiaomi.com"
-        private const val PREF_SAVED_COOKIES = "auth_cookie_cache"
-        private const val PREF_DEVICE_ID = "auth_device_identifier"
+        const val SID = "health-glasses"
+        const val ACCOUNT_ORIGIN = "https://account.xiaomi.com"
+        const val IOT_ORIGIN = "https://hlth.io.mi.com"
+        const val LIST_PATH = "/glasses/source/get_source_list"
+        const val AUTH_KEY_COOKIE = "rwelJuWBFJxmbMKD"
+        const val JSON_PREFIX = "&&&START&&&"
+        const val DEFAULT_LOCALE = "zh_CN"
+        const val SDK_VERSION_COOKIE = "accountsdk-18.8.15"
+
+        internal const val PREF_DEVICE_ID = "auth_device_identifier"
+        internal const val PREF_SAVED_COOKIES_JSON = "auth_cookies_json"
+
+        private const val LIST_PAYLOAD = """{"model":"","page_size":100,"status":1}"""
+    }
+}
+
+private fun createHttpClient(cookieJar: CookieJar, userAgent: String): OkHttpClient =
+    OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().header("User-Agent", userAgent).build())
+        }
+        .build()
+
+private fun resolveDeviceId(store: AuthStore, random: SecureRandom): String {
+    val existing = store.getString(MiAuthManager.PREF_DEVICE_ID)
+    if (existing != null && isHexDeviceId(existing)) return existing
+
+    val bytes = ByteArray(8)
+    random.nextBytes(bytes)
+    val generated = MiCloudCrypto.bytesToHexLower(bytes).uppercase(Locale.US)
+    store.putString(MiAuthManager.PREF_DEVICE_ID, generated)
+    return generated
+}
+
+private fun isHexDeviceId(value: String): Boolean =
+    value.length == 16 && value.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }
+
+/**
+ * 内存里收全部未过期 cookie，落盘只收受控域。
+ *
+ * 二次验证的 cookie 可能由非 `xiaomi.com` 域下发，而 `ick` 参数必须能读到它，
+ * 所以内存层不做域过滤；持久化仍然只认受控域，避免把第三方域的凭据写进存储。
+ */
+internal class PersistentXiaomiCookieJar(
+    private val store: AuthStore,
+    private val clockMs: () -> Long,
+    private val accountHost: String,
+    private val deviceId: String,
+    private val sdkVersion: String = MiAuthManager.SDK_VERSION_COOKIE,
+    private val allowedDomainSuffix: String = "xiaomi.com",
+) : CookieJar {
+
+    private val lock = Any()
+    private val stored = mutableListOf<Cookie>()
+
+    init {
+        load()
+        ensureBaselineCookiesLocked()
+    }
+
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        synchronized(lock) {
+            dropExpiredLocked()
+            for (cookie in cookies) {
+                val existing = stored.indexOfFirst {
+                    it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path
+                }
+                if (cookie.expiresAt <= clockMs()) {
+                    if (existing >= 0) stored.removeAt(existing)
+                    continue
+                }
+                if (existing >= 0) stored[existing] = cookie else stored.add(cookie)
+            }
+            persistLocked()
+        }
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(lock) {
+        val changed = dropExpiredLocked()
+        if (changed) persistLocked()
+        stored.filter { it.matches(url) }
+    }
+
+    /** 只在受控域（`xiaomi.com` 或测试用的账号域）的未过期 cookie 中读取。 */
+    fun readXiaomiCookie(name: String): String = synchronized(lock) {
+        dropExpiredLocked()
+        stored.filter { it.name == name && isAllowedDomain(it.domain) }
+            .maxByOrNull { it.path.length }
+            ?.value
+            .orEmpty()
+    }
+
+    /** 在内存全部未过期 cookie 中读取；同名时优先受控域，避免第三方域覆盖账号域。 */
+    fun readAnyCookie(name: String): String = synchronized(lock) {
+        dropExpiredLocked()
+        val candidates = stored.filter { it.name == name }
+        val scoped = candidates.filter { isAllowedDomain(it.domain) }
+        (scoped.ifEmpty { candidates })
+            .maxByOrNull { it.path.length }
+            ?.value
+            .orEmpty()
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            stored.clear()
+            store.remove(MiAuthManager.PREF_SAVED_COOKIES_JSON)
+            // 会话清空后固定项仍要留在内存里，否则下一次请求就缺 sdkVersion / deviceId。
+            ensureBaselineCookiesLocked()
+        }
+    }
+
+    /**
+     * 注入 `sdkVersion` 与 `deviceId` 两个固定 Cookie（已存在则跳过）。
+     *
+     * 正式账号域下按域 cookie 下发，测试或自建账号域下退化为 hostOnly。
+     */
+    private fun ensureBaselineCookiesLocked() {
+        val production = isProductionAccount()
+        for ((name, value) in listOf("sdkVersion" to sdkVersion, "deviceId" to deviceId)) {
+            if (stored.any { it.name == name && it.path == "/" }) continue
+            val builder = Cookie.Builder().name(name).value(value).path("/")
+            if (production) {
+                builder.domain(allowedDomainSuffix)
+            } else {
+                builder.hostOnlyDomain(accountHost)
+            }
+            stored.add(builder.build())
+        }
+    }
+
+    private fun dropExpiredLocked(): Boolean {
+        val now = clockMs()
+        return stored.removeAll { it.expiresAt <= now }
+    }
+
+    private fun isProductionAccount(): Boolean {
+        val account = accountHost.lowercase(Locale.US)
+        return account == allowedDomainSuffix || account.endsWith(".$allowedDomainSuffix")
+    }
+
+    private fun isAllowedDomain(domain: String): Boolean {
+        if (domain.isEmpty()) return false
+        val host = domain.lowercase(Locale.US)
+        return if (isProductionAccount()) {
+            host == allowedDomainSuffix || host.endsWith(".$allowedDomainSuffix")
+        } else {
+            host == accountHost.lowercase(Locale.US)
+        }
+    }
+
+    private fun persistLocked() {
+        // 域过滤只作用于落盘：内存仍需保留跨域的 identity_session。
+        val persistable = stored.filter { isAllowedDomain(it.domain) }
+        val items = persistable.map { cookie ->
+            linkedMapOf<String, Any?>(
+                "name" to cookie.name,
+                "value" to cookie.value,
+                "domain" to cookie.domain,
+                "path" to cookie.path,
+                "expiresAt" to cookie.expiresAt,
+                "secure" to cookie.secure,
+                "httpOnly" to cookie.httpOnly,
+                "hostOnly" to cookie.hostOnly,
+            )
+        }
+        store.putString(MiAuthManager.PREF_SAVED_COOKIES_JSON, MiniJson.stringify(items))
+    }
+
+    private fun load() {
+        val raw = store.getString(MiAuthManager.PREF_SAVED_COOKIES_JSON) ?: return
+        val items = try {
+            MiniJson.parseArray(raw)
+        } catch (e: IllegalArgumentException) {
+            return
+        }
+        val now = clockMs()
+        for (item in items) {
+            if (item !is Map<*, *>) continue
+            @Suppress("UNCHECKED_CAST")
+            val entry = item as Map<String, Any?>
+            val name = entry.str("name")
+            val domain = entry.str("domain")
+            if (name.isEmpty() || domain.isEmpty()) continue
+            val expiresAt = entry.longOrNull("expiresAt") ?: Long.MAX_VALUE
+            if (expiresAt <= now) continue
+            val path = entry.str("path").ifEmpty { "/" }
+            val builder = Cookie.Builder()
+                .name(name)
+                .value(entry.str("value"))
+                .path(path)
+            if (entry.boolOrNull("hostOnly") == true) {
+                builder.hostOnlyDomain(domain)
+            } else {
+                builder.domain(domain)
+            }
+            if (entry.boolOrNull("secure") == true) builder.secure()
+            if (entry.boolOrNull("httpOnly") == true) builder.httpOnly()
+            if (expiresAt != Long.MAX_VALUE) builder.expiresAt(expiresAt)
+            val cookie = try {
+                builder.build()
+            } catch (e: IllegalArgumentException) {
+                continue
+            }
+            stored.add(cookie)
+        }
     }
 }

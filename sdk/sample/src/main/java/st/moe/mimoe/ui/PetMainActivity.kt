@@ -24,8 +24,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import st.moe.mimoe.Pairing
 import st.moe.mimoe.runtime.CompanionLink
 import st.moe.mimoe.runtime.GlassesController
 import st.moe.mimoe.runtime.GlassesService
@@ -61,7 +63,7 @@ class PetMainActivity : ComponentActivity() {
         setContent {
             PetTheme {
                 val state by controller.ui.collectAsStateWithLifecycle()
-                var currentTab by remember { mutableIntStateOf(0) }
+                var currentTab by rememberSaveable { mutableIntStateOf(0) }
                 val probe by probeMode
                 var showXiaomiSheet by remember { mutableStateOf(false) }
                 var showDirectTokenSheet by remember { mutableStateOf(false) }
@@ -90,6 +92,8 @@ class PetMainActivity : ComponentActivity() {
                         want += Manifest.permission.NEARBY_WIFI_DEVICES
                     }
                     want += Manifest.permission.ACCESS_FINE_LOCATION
+                    // Android 12 起蓝牙扫描只给「大致位置」也能用，两个一起要才不会白弹
+                    want += Manifest.permission.ACCESS_COARSE_LOCATION
                     permissionLauncher.launch(want.toTypedArray())
                 }
 
@@ -149,13 +153,16 @@ class PetMainActivity : ComponentActivity() {
                         } else when (currentTab) {
                             0 -> PetHomeScreen(
                                 state = state,
-                                onReconnect = { controller.reconnectNow("user tapped reconnect") }
+                                onReconnect = { controller.reconnectNow("user tapped reconnect") },
+                                onDisconnect = { controller.disconnect() },
+                                onGoToSettings = { currentTab = 3 }
                             )
                             1 -> LiveStreamScreen(
                                 state = state.stream,
                                 onSurfaceReady = { surface -> controller.setPreviewSurface(surface) },
                                 onStartStream = { url, res, fps -> controller.startLiveStream(url, res, fps) },
-                                onStopStream = { controller.stopLiveStream() }
+                                onStopStream = { controller.stopLiveStream() },
+                                onRefreshIps = { controller.refreshPhoneIps() }
                             )
                             2 -> GalleryScreen(
                                 state = state.media,
@@ -177,9 +184,30 @@ class PetMainActivity : ComponentActivity() {
                                 },
                                 onRefreshCounters = { controller.refreshLinkCounters() },
                                 onCopyLogs = copyLogs,
-                                onSaveCloud = { host, port, tls, token, caPem ->
-                                    controller.saveCloudConfig(host, port, tls, token, caPem)
-                                }
+                                onClearLogs = { controller.clearLogs() },
+                                onSaveCloud = { host, port, tls, token, caPem, trustSystemCa ->
+                                    controller.saveCloudConfig(
+                                        host = host,
+                                        port = port,
+                                        tls = tls,
+                                        token = token,
+                                        caPem = caPem,
+                                        trustSystemCa = trustSystemCa,
+                                        reconnectNowIfReady = true
+                                    )
+                                    Toast.makeText(this, "云端配置已保存", Toast.LENGTH_SHORT).show()
+                                },
+                                onApplyPairing = { raw ->
+                                    when (val result = controller.applyPairingString(raw)) {
+                                        is Pairing.Result.Ok -> {
+                                            Toast.makeText(this, "配对串已解析并保存", Toast.LENGTH_SHORT).show()
+                                            null
+                                        }
+                                        is Pairing.Result.Err -> result.reason
+                                    }
+                                },
+                                onReconnectCloud = { controller.reconnectCloud() },
+                                onLogoutXiaomi = { controller.logoutXiaomi() }
                             )
                         }
                     }
@@ -190,10 +218,15 @@ class PetMainActivity : ComponentActivity() {
                     XiaomiAuthSheet(
                         onDismiss = { showXiaomiSheet = false },
                         onLoginClick = { user, pass -> controller.loginXiaomi(user, pass) },
-                        onSubmit2Fa = { code -> controller.submitXiaomi2Fa(code) },
+                        onSubmit2Fa = { code, viaEmail -> controller.submitXiaomi2Fa(code, viaEmail) },
+                        onRequest2FaCode = { viaEmail -> controller.requestXiaomi2FaCode(viaEmail) },
                         is2FaRequired = state.auth.is2FaRequired,
                         isLoading = state.auth.isLoading,
-                        errorMessage = state.auth.error
+                        challengeEmailAvailable = state.auth.challengeEmailAvailable,
+                        challengeSmsAvailable = state.auth.challengeSmsAvailable,
+                        challengeViaEmail = state.auth.challengeViaEmail,
+                        errorMessage = state.auth.error,
+                        isLoggedIn = state.auth.isLoggedIn
                     )
                 }
 
@@ -210,8 +243,8 @@ class PetMainActivity : ComponentActivity() {
                             controller.stopBluetoothScan()
                             showDirectTokenSheet = false
                         },
-                        onSave = { mac, tokenHex ->
-                            controller.setCredentials(mac, tokenHex)
+                        onSave = { mac, tokenHex, deviceName ->
+                            controller.setCredentials(mac, tokenHex, deviceName)
                         }
                     )
                 }

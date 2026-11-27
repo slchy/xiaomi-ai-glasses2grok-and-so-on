@@ -3,22 +3,13 @@ package st.moe.mimoe
 import java.io.ByteArrayOutputStream
 
 /**
- * 云端线协议：[type:u8][len:u32 LE][payload]。
+ * 云端线协议：`[type:u8][len:u32 LE][payload]`。
  *
- * 与云端仓 `src/frame.ts` 是同一份约定的两种实现 —— 那边是 TS 的参照版，
- * 这边是手机上真正跑的那份。**没有第三方依赖**：这层只做字节，不做 IO。
+ * 与云端 `src/frame.ts` 同构，无第三方依赖：只做字节编解码，不做 IO。
  *
- * ## 两个版本
- *
- * v2 只**新增**帧类型，不改旧帧含义，谁说哪个版本由 `Hello` → `Welcome` 定：
- *
- * ```text
- * 设备 ── Hello{proto:2, capabilities} ──▶ 云端
- *      ◀── Welcome{"proto":2} ─────────── 认了：之后用 Call / Event / CaptureImage
- *      （没有 Welcome）                   老服务端或能力不合法：照 v1 说话
- * ```
- *
- * v1 的控制串（`take_photo` …）与状态帧（`hq_armed` …）**保留**：降级时用得上。
+ * v2 只新增帧类型，不改旧帧含义，版本由 `Hello` → `Welcome` 协商：
+ * - 收到 `Welcome`：使用 `Call` / `Event` / `CaptureImage`
+ * - 未收到 `Welcome`：退回 v1 控制串与状态帧
  */
 internal object Wire {
 
@@ -28,7 +19,7 @@ internal object Wire {
     const val UP_WAKE = 3
     const val UP_PING = 4
 
-    /** v1 状态事件（UTF-8 JSON）：高清照流程的「就绪 / 出图 / 失败」靠它告诉云端 */
+    /** v1 状态事件（UTF-8 JSON）：高清照流程的「就绪 / 出图 / 失败」 */
     const val UP_STATUS = 5
     const val UP_HELLO = 6
 
@@ -52,6 +43,7 @@ internal object Wire {
     const val DOWN_PONG = 5
 
     private const val HEADER = 5
+    private const val MAX_FRAME_LEN = 32 * 1024 * 1024
 
     fun frame(type: Int, payload: ByteArray): ByteArray {
         val out = ByteArray(HEADER + payload.size)
@@ -65,11 +57,10 @@ internal object Wire {
     }
 
     /**
-     * `Hello`。字段都可选；token 为空就不带（服务端没配鉴权时它不关心）。
+     * `Hello`。字段都可选；token 为空就不带。
      *
      * [capabilities] 非 null 就按 `proto:2` 自报能力，否则退回 `proto:1`。
-     * [resumed] 让云端区分「用户开的通道」与「supervisor 自动重连」—— 后者不该
-     * 触发那次主动开麦，否则网络每抖一下眼镜就被唤醒。
+     * [resumed] 区分「主动建连」与「supervisor 自动重连」，避免网络抖动触发主动开麦。
      */
     fun hello(
         deviceId: String,
@@ -96,11 +87,9 @@ internal object Wire {
     }
 
     /**
-     * 这台手机**真的**做得到的能力（`Hello.capabilities`）。
+     * 本端实际实现的能力清单（`Hello.capabilities`）。
      *
-     * 只写有实现的部分：`summon` 来自按键上报（`MisSpecEvent`），`played` 来自
-     * 播放队列真播空，`presence` / `power` 是 `id=79` / `id=97` 的转发。
-     * `detail` 要用户按快门（程序化快门不落盘），所以 `needsUser=true`。
+     * `detail` 需要用户按物理快门落盘，所以 `needsUser=true`。
      */
     fun capabilities(): String = buildString {
         append("{\"audioIn\":\"msbc\"")
@@ -156,13 +145,26 @@ internal object Wire {
         return out
     }
 
-    private fun escape(text: String): String =
-        text.replace("\\", "\\\\").replace("\"", "\\\"")
+    private fun escape(text: String): String = buildString(text.length + 4) {
+        for (c in text) {
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                else -> if (c.code < 0x20) {
+                    append("\\u%04x".format(c.code))
+                } else {
+                    append(c)
+                }
+            }
+        }
+    }
 
-    /**
-     * 状态事件。高清照只有在**人按下快门**之后才会有图，这中间要几十秒，
-     * 云端必须知道「就绪了，等他按」和「他没按，别等了」，否则只能盲目超时。
-     */
+    /** v1 状态事件（UTF-8 JSON）。 */
     fun status(event: String, vararg fields: Pair<String, String>): ByteArray {
         val json = buildString {
             append("{\"ev\":\"").append(escape(event)).append('"')
@@ -178,7 +180,13 @@ internal object Wire {
     class Decoder {
         private val buffer = ByteArrayOutputStream()
 
+        /** 重连时必须清掉上一条连接残留的半帧，避免把新连接首帧拼坏。 */
+        fun reset() {
+            buffer.reset()
+        }
+
         fun push(chunk: ByteArray, at: Int, size: Int): List<Pair<Int, ByteArray>> {
+            if (size <= 0) return emptyList()
             buffer.write(chunk, at, size)
             val all = buffer.toByteArray()
             val frames = ArrayList<Pair<Int, ByteArray>>(2)
@@ -189,7 +197,11 @@ internal object Wire {
                     ((all[offset + 2].toInt() and 0xFF) shl 8) or
                     ((all[offset + 3].toInt() and 0xFF) shl 16) or
                     ((all[offset + 4].toInt() and 0xFF) shl 24)
-                if (len < 0 || all.size - offset - HEADER < len) {
+                if (len < 0 || len > MAX_FRAME_LEN) {
+                    buffer.reset()
+                    throw IllegalStateException("非法帧长：$len（type=$type）")
+                }
+                if (all.size - offset - HEADER < len) {
                     break
                 }
                 frames += type to all.copyOfRange(offset + HEADER, offset + HEADER + len)

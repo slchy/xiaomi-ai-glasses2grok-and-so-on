@@ -39,7 +39,7 @@ class BluetoothDiscoveryManager(
                         val broadcastName = intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
                         val name = broadcastName?.takeIf { it.isNotBlank() } ?: safeDeviceName(device)
                         val address = device.address.orEmpty()
-                        val isBonded = device.bondState == BluetoothDevice.BOND_BONDED
+                        val isBonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (_: SecurityException) { false }
                         if (address.isNotEmpty()) {
                             onDeviceFound(
                                 BluetoothDeviceEntry(
@@ -89,7 +89,7 @@ class BluetoothDiscoveryManager(
     @SuppressLint("MissingPermission")
     fun getBondedDevices(): List<BluetoothDeviceEntry> {
         val adp = adapter ?: return emptyList()
-        return runCatching {
+        return try {
             adp.bondedDevices.orEmpty().map { dev ->
                 BluetoothDeviceEntry(
                     name = safeDeviceName(dev),
@@ -97,8 +97,8 @@ class BluetoothDiscoveryManager(
                     isBonded = true
                 )
             }.sortedBy { it.name }
-        }.getOrElse {
-            onLog("读取已配对设备异常: ${it.message}")
+        } catch (e: SecurityException) {
+            onLog("读取已配对设备异常: ${e.message}")
             emptyList()
         }
     }
@@ -116,13 +116,13 @@ class BluetoothDiscoveryManager(
             onLog("无法扫描：蓝牙未开启")
             return false
         }
-        return runCatching {
+        return try {
             if (adp.isDiscovering) {
                 adp.cancelDiscovery()
             }
             adp.startDiscovery()
-        }.getOrElse {
-            onLog("启动蓝牙扫描失败: ${it.message}")
+        } catch (e: SecurityException) {
+            onLog("启动蓝牙扫描失败: ${e.message}")
             false
         }
     }
@@ -133,16 +133,16 @@ class BluetoothDiscoveryManager(
     @SuppressLint("MissingPermission")
     fun stopDiscovery() {
         val adp = adapter ?: return
-        runCatching {
+        try {
             if (adp.isDiscovering) {
                 adp.cancelDiscovery()
             }
+        } catch (_: SecurityException) {
         }
     }
 
-    private fun safeDeviceName(dev: BluetoothDevice): String = runCatching {
-        dev.name?.ifEmpty { dev.address } ?: dev.address
-    }.getOrDefault(dev.address ?: "未知设备")
+    private fun safeDeviceName(dev: BluetoothDevice): String =
+        try { dev.name?.ifEmpty { dev.address } ?: dev.address } catch (_: SecurityException) { dev.address ?: "未知设备" }
 
     fun release() {
         stopDiscovery()

@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,8 +21,8 @@ import st.moe.mimoe.ui.state.PetPhase
 @Composable
 fun PetAuraVisualizer(
     phase: PetPhase,
+    modifier: Modifier = Modifier,
     mood: String = "元气满满",
-    modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "AuraAnim")
 
@@ -101,7 +102,7 @@ fun PetAuraVisualizer(
                 },
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
-                color = Color.White
+                color = MaterialTheme.colorScheme.onBackground
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(

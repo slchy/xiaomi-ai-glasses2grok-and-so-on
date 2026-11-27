@@ -1,7 +1,7 @@
 # 导出清单（由 scripts/ci/export_public.py 生成，勿手改）
 source-repo    private（私有开发树）
 source-commit  omitted（私有开发树；对账见导出日志）
-exported-at    2026-11-22T11:44:44Z
+exported-at    2026-11-27T21:55:10Z
 mock-token     00112233445566778899aabbccddeeff
 transforms
   - 敏感值：测试用握手 token 换成 mock，真机型号换成占位符
@@ -125,39 +125,42 @@ files
   sdk/ktx/src/test/kotlin/io/github/slchy/glasses2grok/sdk/ktx/GlassesFlowTest.kt 2ba7fe87c34cb684
   sdk/README.md                                                          9a41c583e0abdf67
   sdk/sample/build.gradle.kts                                            da328d2bfa4405ec
-  sdk/sample/src/main/AndroidManifest.xml                                a4be791430f7995e
-  sdk/sample/src/main/java/st/moe/mimoe/auth/MiAuthManager.kt            f74c44f337c529f3
+  sdk/sample/src/main/AndroidManifest.xml                                10aa74044e60f3d9
+  sdk/sample/src/main/java/st/moe/mimoe/auth/MiAuthManager.kt            20184868a267d861
+  sdk/sample/src/main/java/st/moe/mimoe/auth/MiCloudCrypto.kt            ac07d6342fdd2cef
+  sdk/sample/src/main/java/st/moe/mimoe/auth/MiniJson.kt                 884b4a7738e5e639
   sdk/sample/src/main/java/st/moe/mimoe/DashboardActivity.kt             5d3438b20ff53e9c
   sdk/sample/src/main/java/st/moe/mimoe/HighResPhoto.kt                  061f12812abf88e9
-  sdk/sample/src/main/java/st/moe/mimoe/MainActivity.kt                  8c977ad2f73ea06d
-  sdk/sample/src/main/java/st/moe/mimoe/media/MediaSync.kt               fb62a865309f1c2f
-  sdk/sample/src/main/java/st/moe/mimoe/PcmPlayer.kt                     ea9d1ad693b1891b
+  sdk/sample/src/main/java/st/moe/mimoe/MainActivity.kt                  fea19e17954f5459
+  sdk/sample/src/main/java/st/moe/mimoe/media/MediaSync.kt               3022bf7febbed942
+  sdk/sample/src/main/java/st/moe/mimoe/Pairing.kt                       ca79ef3456b7deb2
+  sdk/sample/src/main/java/st/moe/mimoe/PcmPlayer.kt                     9614cf50d13593fe
   sdk/sample/src/main/java/st/moe/mimoe/PhotoFsm.kt                      38d86162f4bf099a
   sdk/sample/src/main/java/st/moe/mimoe/PhotoJob.kt                      f76252e1d0b586a8
-  sdk/sample/src/main/java/st/moe/mimoe/runtime/BluetoothDiscoveryManager.kt 4bcbaa5cbe1678cd
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/BluetoothDiscoveryManager.kt 905d5cea207e6074
   sdk/sample/src/main/java/st/moe/mimoe/runtime/CompanionLink.kt         fe19742e6f217c12
-  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesController.kt     224e232ffe26b795
-  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesService.kt        0d0db9b9c3cf59bf
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesController.kt     46694c978df446d7
+  sdk/sample/src/main/java/st/moe/mimoe/runtime/GlassesService.kt        e5565ca97a6404c4
   sdk/sample/src/main/java/st/moe/mimoe/stream/Amf0.kt                   07fcf86a685993db
   sdk/sample/src/main/java/st/moe/mimoe/stream/Flv.kt                    deb70d5a5ccb2679
-  sdk/sample/src/main/java/st/moe/mimoe/stream/LivePreview.kt            346c4cfaae88a187
-  sdk/sample/src/main/java/st/moe/mimoe/stream/RtmpServer.kt             32c9f1e3f74893d3
-  sdk/sample/src/main/java/st/moe/mimoe/Tls.kt                           17d6e11d77beb2ec
-  sdk/sample/src/main/java/st/moe/mimoe/ui/components/AnnouncementCard.kt 869fd9c8bae33448
-  sdk/sample/src/main/java/st/moe/mimoe/ui/components/DirectTokenSheet.kt d9ec58cafd34fc94
-  sdk/sample/src/main/java/st/moe/mimoe/ui/components/HardwareCapsule.kt f77dad3e9e2aa4f7
-  sdk/sample/src/main/java/st/moe/mimoe/ui/components/PetAuraVisualizer.kt 8a65e55023f4c985
-  sdk/sample/src/main/java/st/moe/mimoe/ui/components/XiaomiAuthSheet.kt c3d9ababbfc23fdd
-  sdk/sample/src/main/java/st/moe/mimoe/ui/PetMainActivity.kt            7a9faa8c68d9c35f
-  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/GalleryScreen.kt      503bd69f6e4a39c2
-  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/LiveStreamScreen.kt   d570d5de4e674710
-  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/PetHomeScreen.kt      d26b1a37e7062703
-  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/ProbeScreen.kt        15e810ebc5b78650
-  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/SettingsScreen.kt     a5e5e61bf9ccd260
-  sdk/sample/src/main/java/st/moe/mimoe/ui/state/PetUiState.kt           e202170ce99d696a
+  sdk/sample/src/main/java/st/moe/mimoe/stream/LivePreview.kt            760ae1534257891a
+  sdk/sample/src/main/java/st/moe/mimoe/stream/RtmpServer.kt             a95a1a46c885c26a
+  sdk/sample/src/main/java/st/moe/mimoe/Tls.kt                           3c7a0dd7e3f87432
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/AnnouncementCard.kt 11c2279539d68eca
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/DirectTokenSheet.kt f99ca8d3950f221c
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/HardwareCapsule.kt c57148142d60f89b
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/PetAuraVisualizer.kt af6ff19b2fbe937a
+  sdk/sample/src/main/java/st/moe/mimoe/ui/components/XiaomiAuthSheet.kt d395b2b470b582e4
+  sdk/sample/src/main/java/st/moe/mimoe/ui/PetMainActivity.kt            25556d07fe897425
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/GalleryScreen.kt      b7492dfed13f395f
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/LiveStreamScreen.kt   c60fa321282e43cd
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/PetHomeScreen.kt      5af2582aec1c008f
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/ProbeScreen.kt        d0ddae53a3aac1ca
+  sdk/sample/src/main/java/st/moe/mimoe/ui/screens/SettingsScreen.kt     1654aa2bae5ad7cb
+  sdk/sample/src/main/java/st/moe/mimoe/ui/state/PetUiState.kt           5ec18d4a6cb57ef4
   sdk/sample/src/main/java/st/moe/mimoe/ui/theme/PetTheme.kt             ecd53a80e04089f5
-  sdk/sample/src/main/java/st/moe/mimoe/VoiceLink.kt                     79297a77d7df6a52
-  sdk/sample/src/main/java/st/moe/mimoe/Wire.kt                          30f20b11465c6fd4
+  sdk/sample/src/main/java/st/moe/mimoe/VoiceLink.kt                     8db6cf7c4e9ea820
+  sdk/sample/src/main/java/st/moe/mimoe/Wire.kt                          0cb544fdcf1536b8
   sdk/sample/src/main/res/layout/activity_dashboard.xml                  62877d6035b31c25
   sdk/sample/src/main/res/layout/activity_main.xml                       928f05161757c12b
   sdk/sample/src/main/res/mipmap-anydpi-v26/ic_launcher.xml              983ee7edd52dd1b7
@@ -183,7 +186,12 @@ files
   sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher_monochrome.png      6ed6c0fda4a65cc5
   sdk/sample/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png           b0b41cde73f89328
   sdk/sample/src/main/res/values/colors.xml                              84745f293dcc72f7
+  sdk/sample/src/test/java/st/moe/mimoe/auth/MiAuthTest.kt               3ba08017c3a75a62
+  sdk/sample/src/test/java/st/moe/mimoe/PairingTest.kt                   7a0721aee6776ad4
   sdk/sample/src/test/java/st/moe/mimoe/PhotoFsmTest.kt                  f6262735e8d2e73c
+  sdk/sample/src/test/java/st/moe/mimoe/StreamCodecTest.kt               dd04e9de35e6ea42
+  sdk/sample/src/test/java/st/moe/mimoe/TlsTest.kt                       ba9cdcf2f2904c7f
+  sdk/sample/src/test/java/st/moe/mimoe/WireTest.kt                      6403499cd0e73610
   sdk/settings.gradle.kts                                                78d9d2adf59ab1d8
   sdk/transport/build.gradle.kts                                         b947ffc88f9f2379
   sdk/transport/consumer-rules.pro                                       eb169144bff14335

@@ -324,13 +324,16 @@ class MainActivity : Activity() {
             emptySet<BluetoothDevice>()
         }
         devices.clear()
-        devices += bonded.sortedBy { it.name ?: it.address }
+        devices += bonded.sortedBy { safeDeviceName(it) }
         spinner.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            devices.map { "${it.name ?: "?"}  ${it.address}" },
+            devices.map { "${safeDeviceName(it)}  ${it.address}" },
         )
     }
+
+    private fun safeDeviceName(device: BluetoothDevice): String =
+        try { device.name ?: device.address } catch (_: SecurityException) { device.address }
 
     private fun connect() {
         val device = devices.getOrNull(spinner.selectedItemPosition) ?: run {
@@ -339,7 +342,7 @@ class MainActivity : Activity() {
         }
 
         session?.close()
-        log("open(${device.name} ${device.address})")
+        log("open(${safeDeviceName(device)} ${device.address})")
         val s = try {
             // 门面自己解 hex（B-001），这里不再抄一份 parseToken
             GlassesSession.open(this, device, tokenInput.text.toString(), SessionOptions(diagnostics = true))

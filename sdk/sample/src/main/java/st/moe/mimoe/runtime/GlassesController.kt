@@ -1,14 +1,12 @@
 package st.moe.mimoe.runtime
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.view.Surface
 import io.github.slchy.glasses2grok.core.live.LiveStreaming
-import io.github.slchy.glasses2grok.core.query.DeviceStatus
 import io.github.slchy.glasses2grok.core.query.MusicControlTap
 import io.github.slchy.glasses2grok.core.query.QueryResult
 import io.github.slchy.glasses2grok.core.query.RecordGesture
@@ -17,15 +15,20 @@ import io.github.slchy.glasses2grok.core.session.GlassesEvent
 import io.github.slchy.glasses2grok.core.session.SessionState
 import io.github.slchy.glasses2grok.core.voice.VoiceEvent
 import org.json.JSONObject
+import st.moe.mimoe.Pairing
 import st.moe.mimoe.PhotoJob
 import st.moe.mimoe.VoiceLink
 import st.moe.mimoe.Wire
+import st.moe.mimoe.auth.AuthErrorKind
+import st.moe.mimoe.auth.AuthException
+import st.moe.mimoe.auth.GlassesCredential
+import st.moe.mimoe.auth.LoginResult
 import st.moe.mimoe.auth.MiAuthManager
 import st.moe.mimoe.media.MediaSync
 import st.moe.mimoe.stream.LivePreview
-import st.moe.mimoe.stream.PreviewState
 import st.moe.mimoe.ui.state.*
 import io.github.slchy.glasses2grok.sdk.GlassesSession
+import io.github.slchy.glasses2grok.sdk.SendResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,9 +50,30 @@ class GlassesController private constructor(private val app: Context) {
         (app.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
     private val authManager = MiAuthManager(prefs)
+
+    /** 当前眼镜会话。回调线程与 UI 线程都会读，换会话时用身份核对挡掉迟到的旧事件 */
+    @Volatile
     private var session: GlassesSession? = null
+
+    /** 当前云端通道。所有回调进入业务前都要核对 `voiceLink === created` */
+    @Volatile
     private var voiceLink: VoiceLink? = null
+
     private var isReconnecting = AtomicBoolean(false)
+
+    /**
+     * 是否把眼镜上行音频转发给云端。
+     *
+     * 摘下后暂停：设备仍可能推「监视级」音频，转发上去只会白烧 ASR。下次唤醒恢复。
+     */
+    @Volatile
+    private var forwarding = true
+
+    /** 摘下期间丢掉了多少帧（每 100 帧记一行，便于看「到底有没有在推」） */
+    private var droppedWhileOff = 0L
+
+    /** 相册同步单飞：P2P 组只能有一条 */
+    private val isSyncingMedia = AtomicBoolean(false)
 
     /** `disconnect()` 的幂等闸门（云端 `session.end` 与用户操作可能同时到） */
     private val isDisconnecting = AtomicBoolean(false)
@@ -103,12 +127,15 @@ class GlassesController private constructor(private val app: Context) {
     // ----------------------------------------------------
 
     /** 最后一次「有动静」的时刻：音频帧、云端播报、唤醒、拍照流程都会刷新它 */
+    @Volatile
     private var lastActiveAtMs = 0L
 
     /** 本轮是否已经发过结束帧 —— 防止每 8 s 一帧刷屏 */
+    @Volatile
     private var idleEnded = false
 
     /** 设备是否还处在「会话中」（见过 `id=10 OPEN_DEVICE` 或云端播报过） */
+    @Volatile
     private var sessionSeen = false
 
     /** 空闲计时器只在主线程跑 */
@@ -155,11 +182,17 @@ class GlassesController private constructor(private val app: Context) {
     init {
         // 读取持久化配置
         val addr = prefs.getString("address", "").orEmpty()
+        // 历史版本可能存了带空格/冒号的大写写法，读出来先归一再进 UI，否则长度校验会误判
         val token = prefs.getString("tokenHex", "").orEmpty()
+            .replace(" ", "")
+            .replace(":", "")
+            .trim()
+            .lowercase()
         val keep = prefs.getBoolean("keep_connected", true)
         val cdm = if (addr.isNotEmpty()) CompanionLink.isAssociated(app, addr) else false
 
         val devName = prefs.getString("deviceName", "Xiaomi AI Glasses") ?: "Xiaomi AI Glasses"
+        val cloudCfg = readCloudConfig()
 
         _ui.update {
             it.copy(
@@ -168,7 +201,8 @@ class GlassesController private constructor(private val app: Context) {
                 deviceName = devName,
                 keepConnected = keep,
                 cdmAssociated = cdm,
-                cloud = readCloudConfig(),
+                cloud = cloudCfg,
+                cloudStatus = if (cloudCfg.configured) "待连接" else "未配置",
                 stream = it.stream.copy(phoneIps = LivePreview.addresses())
             )
         }
@@ -182,10 +216,23 @@ class GlassesController private constructor(private val app: Context) {
         tls = prefs.getBoolean(KEY_CLOUD_TLS, false),
         token = prefs.getString(KEY_CLOUD_TOKEN, "").orEmpty(),
         caPem = prefs.getString(KEY_CLOUD_CA, "").orEmpty(),
+        trustSystemCa = prefs.getBoolean(KEY_CLOUD_TRUST_SYSTEM_CA, false),
     )
 
-    /** 保存云端通道配置。只落 prefs + 状态；下一次 `READY` 生效（正在跑的通道不动）。 */
-    fun saveCloudConfig(host: String, port: Int, tls: Boolean, token: String, caPem: String) {
+    /**
+     * 保存云端通道配置。只落 prefs + 状态；正在跑的通道不动。
+     *
+     * @param reconnectNowIfReady 保存后若眼镜已 `READY`，立刻用新配置重建通道
+     */
+    fun saveCloudConfig(
+        host: String,
+        port: Int,
+        tls: Boolean,
+        token: String,
+        caPem: String,
+        trustSystemCa: Boolean = false,
+        reconnectNowIfReady: Boolean = false,
+    ) {
         val cleanHost = host.trim()
         val cleanPort = port.coerceIn(1, 65535)
         val cleanToken = token.trim()
@@ -196,6 +243,7 @@ class GlassesController private constructor(private val app: Context) {
             .putBoolean(KEY_CLOUD_TLS, tls)
             .putString(KEY_CLOUD_TOKEN, cleanToken)
             .putString(KEY_CLOUD_CA, cleanCa)
+            .putBoolean(KEY_CLOUD_TRUST_SYSTEM_CA, trustSystemCa)
             .apply()
         _ui.update {
             it.copy(
@@ -205,15 +253,66 @@ class GlassesController private constructor(private val app: Context) {
                     tls = tls,
                     token = cleanToken,
                     caPem = cleanCa,
-                )
+                    trustSystemCa = trustSystemCa,
+                ),
+                cloudStatus = when {
+                    cleanHost.isEmpty() -> "未配置"
+                    // 通道还在跑且不要求立刻重建：别把「已连接」/「鉴权失败」覆写回「待连接」
+                    reconnectNowIfReady || voiceLink == null -> "待连接"
+                    else -> it.cloudStatus
+                },
             )
         }
         log(
             "云端通道已保存：${if (cleanHost.isEmpty()) "(空)" else "$cleanHost:$cleanPort"}" +
                 " TLS=${if (tls) "开" else "关"}" +
                 " token=${if (cleanToken.isEmpty()) "无" else "${cleanToken.length} 字符"}" +
-                " CA=${if (cleanCa.isEmpty()) "跟随 assets" else "${cleanCa.length} 字符"}",
+                " CA=${if (cleanCa.isEmpty()) "跟随 assets" else "${cleanCa.length} 字符"}" +
+                " 系统CA=${if (trustSystemCa) "信" else "不信"}",
         )
+        if (reconnectNowIfReady && session?.state == SessionState.READY) {
+            startVoiceLink()
+        }
+    }
+
+    /**
+     * 粘贴配对串（`dshpet://pair?...`）直接配置云端通道。
+     *
+     * 只改能解析到的四项；手填的 CA 与「信任系统 CA」保持原样（配对串里没有它们）。
+     */
+    internal fun applyPairingString(raw: String): Pairing.Result =
+        when (val result = Pairing.parse(raw)) {
+            is Pairing.Result.Err -> {
+                log("配对串解析失败：${result.reason}")
+                result
+            }
+            is Pairing.Result.Ok -> {
+                val fields = result.fields
+                if (Pairing.looksLikeGlassesToken(fields.token)) {
+                    log("提醒：配对串里的 token 是 32 位 hex，与眼镜凭据同形；云端 token 应更长，连不上时先核对这里")
+                }
+                val cloud = _ui.value.cloud
+                saveCloudConfig(
+                    host = fields.host,
+                    port = fields.port,
+                    tls = fields.tls,
+                    token = fields.token,
+                    caPem = cloud.caPem,
+                    trustSystemCa = cloud.trustSystemCa,
+                    reconnectNowIfReady = true,
+                )
+                result
+            }
+        }
+
+    /** 手动重连云通道（改了 CA / 开关 TLS 之后不用等重连蓝牙）。 */
+    fun reconnectCloud() {
+        if (session?.state == SessionState.READY) {
+            log("云端通道重连（用户操作）")
+            startVoiceLink()
+        } else {
+            log("眼镜未连接，云端通道等 READY 后再连")
+        }
     }
 
     fun refreshPairedDevices() {
@@ -246,6 +345,8 @@ class GlassesController private constructor(private val app: Context) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         val line = "[$time] $msg"
         _ui.update { it.copy(logs = (it.logs + line).takeLast(150)) }
+        // 界面上的日志会被刷掉，Logcat 里留一份便于和真机时间线对齐
+        android.util.Log.i("miMoe", msg)
     }
 
     // ----------------------------------------------------
@@ -270,9 +371,19 @@ class GlassesController private constructor(private val app: Context) {
         scope.launch(Dispatchers.IO) {
             try {
                 val addr = _ui.value.address
+                // 空格与冒号由 SDK 的 open(hex) 忽略；这里先归一再判长度，报错才准
                 val tokenHex = _ui.value.tokenHex
+                    .replace(" ", "")
+                    .replace(":", "")
+                    .trim()
+                    .lowercase()
                 if (addr.isBlank() || tokenHex.length != 32) {
                     log("Cannot reconnect ($reason): missing MAC or 32-char token")
+                    return@launch
+                }
+                // 长度够但混进了非 hex 字符：SDK 会在 open() 里抛，界面却已停在 CONNECTING
+                if (!tokenHex.all { it in "0123456789abcdef" }) {
+                    log("Cannot reconnect ($reason): token 不是 32 位十六进制")
                     return@launch
                 }
 
@@ -290,22 +401,43 @@ class GlassesController private constructor(private val app: Context) {
                     return@launch
                 }
 
-                val token16 = runCatching { hexToBytes(tokenHex) }.getOrElse {
-                    log("Token format error")
-                    return@launch
+                // Lint 的 MissingPermission 只认显式的 SecurityException 兜底
+                val devLabel = try {
+                    device.name ?: "Glasses"
+                } catch (_: SecurityException) {
+                    "Glasses"
                 }
 
-                log("Reconnecting ($reason) -> ${device.name ?: "Glasses"} ($addr)...")
+                log("Reconnecting ($reason) -> $devLabel ($addr)...")
                 _ui.update { it.copy(connectionState = "CONNECTING", petPhase = PetPhase.SLEEPING) }
 
+                // 先显式停掉旧通道与计时器：换会话后 `voiceLink === created` 的身份核对
+                // 会把旧会话的迟到回调挡掉，靠回调收尾就漏关云端通道/空闲计时器了
+                stopVoiceLink()
+                stopIdleTicker()
                 session?.close()
                 session = null
 
-                val newSession = GlassesSession.open(app, device, token16)
+                val newSession = try {
+                    GlassesSession.open(app, device, tokenHex)
+                } catch (e: IllegalArgumentException) {
+                    log("Token 格式错误：${e.message}")
+                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                    return@launch
+                } catch (e: SecurityException) {
+                    log("缺少蓝牙权限，打开会话被拒：${e.message}")
+                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                    return@launch
+                } catch (e: Exception) {
+                    log("打开会话失败：${e.javaClass.simpleName}: ${e.message}")
+                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                    return@launch
+                }
                 session = newSession
 
+                // 迟到的旧会话事件不能改新会话的状态
                 newSession.addListener { event ->
-                    handleGlassesEvent(event)
+                    if (session === newSession) handleGlassesEvent(event)
                 }
 
                 // 更新 CDM 伴随设备关联状态
@@ -325,14 +457,13 @@ class GlassesController private constructor(private val app: Context) {
         }
         log("User initiated disconnect")
         stopIdleTicker()
-        sessionSeen = false
-        idleEnded = false
         scope.launch(Dispatchers.IO) {
             try {
                 session?.close()
                 session = null
                 stopVoiceLink()
                 preview.stop()
+                resetSessionState()
                 _ui.update {
                     it.copy(
                         connectionState = "DISCONNECTED",
@@ -343,6 +474,36 @@ class GlassesController private constructor(private val app: Context) {
             } finally {
                 isDisconnecting.set(false)
             }
+        }
+    }
+
+    /**
+     * 会话没了之后的统一收尾：在途任务作废，硬件事实与「本轮会话」标志回到未知。
+     *
+     * 断线（用户点 / 云端 `session.end`）与 `CLOSED`/`FAILED` 都走这里 ——
+     * 否则上一轮的电量、佩戴会一直挂在界面上，看着像设备还连着。
+     */
+    private fun resetSessionState() {
+        photoJob.cancel("会话断开")
+        val hadGlance = pendingGlance.getAndSet(null) != null
+        glanceTimeout?.cancel()
+        glanceTimeout = null
+        if (hadGlance) log("会话断开：作废在途的 glance 拍照")
+
+        forwarding = true
+        droppedWhileOff = 0L
+        sessionSeen = false
+        idleEnded = false
+        lastActiveAtMs = 0L
+
+        _ui.update {
+            it.copy(
+                batteryPercent = null,
+                isCharging = false,
+                isWearing = false,
+                wearKnown = false,
+                cloudStatus = if (it.cloud.configured) "已断开" else "未配置",
+            )
         }
     }
 
@@ -371,21 +532,15 @@ class GlassesController private constructor(private val app: Context) {
                     stopVoiceLink()
                     stopIdleTicker()
                     if (event.state == SessionState.CLOSED || event.state == SessionState.FAILED) {
-                        idleEnded = false
-                        sessionSeen = false
-                        lastActiveAtMs = 0L
-                        // 会话没了，在途的 glance 一定不会再有回图；清掉免得下次认错
-                        if (pendingGlance.getAndSet(null) != null) {
-                            glanceTimeout?.cancel()
-                            log("会话结束：作废在途的 glance 拍照")
-                        }
+                        resetSessionState()
                     }
                 }
             }
             is GlassesEvent.WearChanged -> {
                 log("Wear changed: ${event.status}")
                 val isWearing = event.status.isWorn
-                _ui.update { it.copy(isWearing = isWearing) }
+                forwarding = isWearing
+                _ui.update { it.copy(isWearing = isWearing, wearKnown = true) }
                 voiceLink?.sendEventJson(Wire.eventPresenceJson(isWearing))
             }
             is GlassesEvent.BatteryChanged -> {
@@ -396,6 +551,14 @@ class GlassesController private constructor(private val app: Context) {
                 voiceLink?.sendEventJson(Wire.eventPowerJson(status.batteryPercent, status.isCharging))
             }
             is GlassesEvent.Audio -> {
+                if (!forwarding) {
+                    // 已摘下：设备可能还在推「监视级」音频，这类流只会白烧 ASR
+                    droppedWhileOff += 1
+                    if (droppedWhileOff % DROPPED_LOG_EVERY == 0L) {
+                        log("已摘下，累计丢弃 $droppedWhileOff 帧上行音频")
+                    }
+                    return
+                }
                 // 眼镜上行音频裸流（mSBC），原样推给云端 VoiceLink
                 voiceLink?.pushAudio(event.data)
                 touchAudio()
@@ -405,13 +568,25 @@ class GlassesController private constructor(private val app: Context) {
             }
             is GlassesEvent.Voice -> {
                 val voice = event.event
-                if (voice is VoiceEvent.OpenDevice) {
-                    // 设备自己开了语音会话：只有这时才需要「空闲就结束」兜底
-                    sessionSeen = true
-                    touchActive()
-                    log("Voice: 设备打开会话（kind=${voice.kind}）")
-                } else {
-                    log("Voice: $voice")
+                when {
+                    voice is VoiceEvent.Error && voice.isTakenOff -> {
+                        // 摘下 → 暂停转发；下一次唤醒（`OpenDevice`）再恢复
+                        forwarding = false
+                        droppedWhileOff = 0L
+                        _ui.update { it.copy(isWearing = false, wearKnown = true) }
+                        val link = voiceLink
+                        if (link != null && link.isV2) {
+                            link.sendEventJson(Wire.eventPresenceJson(false))
+                        }
+                        log("已摘下 → 暂停转发上行音频（等下次唤醒）")
+                    }
+                    voice is VoiceEvent.OpenDevice -> {
+                        forwarding = true
+                        sessionSeen = true
+                        touchActive()
+                        log("Voice: 设备打开会话（kind=${voice.kind}）")
+                    }
+                    else -> log("Voice: $voice")
                 }
             }
             is GlassesEvent.MisSpecEvent -> {
@@ -544,6 +719,10 @@ class GlassesController private constructor(private val app: Context) {
         if (quietMs < SESSION_IDLE_MS) return
         idleEnded = true
         sessionSeen = false
+        // 采集停了，界面不能继续停在「正在倾听...」
+        if (_ui.value.petPhase == PetPhase.LISTENING) {
+            _ui.update { it.copy(petPhase = PetPhase.STANDBY) }
+        }
         scope.launch(Dispatchers.IO) {
             runCatching { s.endVoiceSession() }
                 .onSuccess { log("空闲 ${quietMs / 1000} s → 结束会话（f1=0），让眼镜回待机：$it") }
@@ -576,6 +755,7 @@ class GlassesController private constructor(private val app: Context) {
         val cloud = _ui.value.cloud
         if (cloud.host.isBlank()) {
             log("云端通道未配置（设置 → 云端通道），本次只做本地设备控制")
+            _ui.update { it.copy(cloudStatus = "未配置") }
             return
         }
         val devId = _ui.value.address.ifEmpty { "glasses-device" }
@@ -584,7 +764,10 @@ class GlassesController private constructor(private val app: Context) {
             "Connecting to dsh-pet cloud: ${cloud.host}:${cloud.port} " +
                 "(TLS: ${cloud.tls}, token: ${if (cloud.token.isEmpty()) "无" else "${cloud.token.length} 字符"})...",
         )
-        voiceLink = VoiceLink(
+        // `created` 在构造期间还没赋值，但回调最早也要 `start()` 之后才会来 —— 所有回调都拿它做身份核对，
+        // 这样上一代 VoiceLink 的迟到回调（断线重连、关闭时排队的）不会改到新通道的状态。
+        lateinit var created: VoiceLink
+        created = VoiceLink(
             context = app,
             host = cloud.host,
             port = cloud.port,
@@ -592,29 +775,85 @@ class GlassesController private constructor(private val app: Context) {
             deviceId = devId,
             useTls = cloud.tls,
             caPem = cloud.caPem,
+            trustSystemCa = cloud.trustSystemCa,
             log = { line -> log("Cloud: $line") },
-            onControl = { cmd -> handleCloudControl(cmd) },
-            onCall = { json -> handleCloudCall(json) },
+            onV2Ready = { if (voiceLink === created) pushInitialV2State() },
+            onLinkState = { state -> if (voiceLink === created) _ui.update { it.copy(cloudStatus = state) } },
+            onControl = { cmd -> if (voiceLink === created) handleCloudControl(cmd) },
+            onCall = { json -> if (voiceLink === created) handleCloudCall(json) },
             onSpeaking = { isSpeaking ->
-                if (isSpeaking) {
-                    sessionSeen = true
-                    touchActive()
-                }
-                _ui.update {
-                    it.copy(petPhase = if (isSpeaking) PetPhase.SPEAKING else PetPhase.STANDBY)
+                if (voiceLink === created) {
+                    if (isSpeaking) {
+                        sessionSeen = true
+                        touchActive()
+                    }
+                    _ui.update {
+                        it.copy(petPhase = if (isSpeaking) PetPhase.SPEAKING else PetPhase.STANDBY)
+                    }
+                    // 内侧指示灯跟着云端播报走（阻塞下发，丢 IO）
+                    setAssistantSpeaking(isSpeaking)
                 }
             },
-            onPlayed = { voiceLink?.sendEventJson(Wire.eventPlayedJson()) },
+            onPlayed = { if (voiceLink === created) created.sendEventJson(Wire.eventPlayedJson()) },
             onClosed = { reason ->
-                log("Cloud disconnected: $reason")
-                _ui.update { it.copy(petPhase = PetPhase.STANDBY) }
+                if (voiceLink === created) {
+                    log("Cloud disconnected: $reason")
+                    // 只在眼镜仍 READY 时回到待机；蓝牙已断（SLEEPING）就别覆盖
+                    if (session?.state == SessionState.READY) {
+                        _ui.update { it.copy(petPhase = PetPhase.STANDBY) }
+                    }
+                }
             }
-        ).apply { start() }
+        )
+        voiceLink = created
+        created.start()
     }
 
     private fun stopVoiceLink() {
-        voiceLink?.close()
+        val link = voiceLink ?: return
+        // 先清引用再 close：close 会同步触发 onClosed，那时 voiceLink 已不是它，回调被身份核对挡掉，
+        // 不会把「蓝牙断开 → SLEEPING」改回 STANDBY
         voiceLink = null
+        link.close()
+    }
+
+    /**
+     * v2 协商完成：把握手前就拿到的事实补发一次。
+     *
+     * 设备可能在 `Welcome` 之前就推过佩戴 / 电量，那时 `sendEventJson` 还没协商完（直接返回
+     * false）；不补发，云端就会一直以为「未知」。
+     */
+    private fun pushInitialV2State() {
+        val link = voiceLink ?: return
+        val state = _ui.value
+        if (state.wearKnown) {
+            link.sendEventJson(Wire.eventPresenceJson(state.isWearing))
+        }
+        val percent = state.batteryPercent
+        if (percent != null) {
+            link.sendEventJson(Wire.eventPowerJson(percent, state.isCharging))
+        }
+    }
+
+    /**
+     * 云端播报状态 → 眼镜内侧指示灯（`Voice id=5` 的 `tts` 字段）。
+     *
+     * 真机实测：`tts=1` 常亮、`tts=0` 回到闪烁；没有活跃会话时这条帧不动灯。
+     * 下发是阻塞的，所以丢 IO；会话没了就什么都不做。
+     */
+    private fun setAssistantSpeaking(speaking: Boolean) {
+        val s = session ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                s.syncVoiceStatus(voice = 1, tts = if (speaking) 1 else 0, operating = 2)
+            }.onSuccess { result ->
+                if (result is SendResult.Rejected) {
+                    log("指示灯下发被拒：${result.code} ${result.reason}")
+                }
+            }.onFailure {
+                log("指示灯下发异常：${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
     }
 
     /**
@@ -641,6 +880,10 @@ class GlassesController private constructor(private val app: Context) {
             "session.end" -> disconnect()
 
             "listen.start" -> {
+                // 云端主动开麦：先恢复转发、记「会话已开始」，否则唤醒后头几十毫秒的音频会被当摘下丢掉
+                forwarding = true
+                sessionSeen = true
+                touchActive()
                 val txn = UUID.randomUUID().toString().replace("-", "")
                 val result = session?.requestWakeUp(txn)
                 log("listen.start → requestWakeUp=$result")
@@ -683,7 +926,8 @@ class GlassesController private constructor(private val app: Context) {
                 if (pendingGlance.getAndSet(null) != null) glanceTimeout?.cancel()
             }
             else -> if (cmd.startsWith("auth_")) {
-                log("云端拒绝鉴权（$cmd），检查「云端通道」里的 token")
+                log("云端拒绝鉴权（$cmd）：token 不对或已过期，检查「云端通道」里的 token 后重连")
+                _ui.update { it.copy(cloudStatus = "鉴权失败") }
             } else {
                 log("Cloud control（未识别）：$cmd")
             }
@@ -705,6 +949,9 @@ class GlassesController private constructor(private val app: Context) {
         }
         sessionSeen = false
         idleEnded = true
+        if (_ui.value.petPhase == PetPhase.LISTENING) {
+            _ui.update { it.copy(petPhase = PetPhase.STANDBY) }
+        }
         scope.launch(Dispatchers.IO) {
             runCatching { s.endVoiceSession() }
                 .onSuccess { log("$why → 停止采集：$it") }
@@ -770,15 +1017,21 @@ class GlassesController private constructor(private val app: Context) {
     }
 
 
+    /** 链路计数是阻塞查询：永远丢 IO，界面点「刷新计数」不会卡主线程。 */
     fun refreshLinkCounters() {
         val s = session ?: return
-        val counters = s.linkCounters()
-        _ui.update {
-            it.copy(
-                txPackets = counters.txFrames,
-                rxPackets = counters.rxFrames,
-                crcErrors = counters.nakSent
-            )
+        scope.launch(Dispatchers.IO) {
+            val counters = runCatching { s.linkCounters() }.getOrElse {
+                log("linkCounters 异常：${it.javaClass.simpleName}: ${it.message}")
+                return@launch
+            }
+            _ui.update {
+                it.copy(
+                    txPackets = counters.txFrames,
+                    rxPackets = counters.rxFrames,
+                    crcErrors = counters.nakSent
+                )
+            }
         }
     }
 
@@ -796,8 +1049,6 @@ class GlassesController private constructor(private val app: Context) {
             return
         }
         val targetUrl = url ?: _ui.value.stream.url
-        log("Starting local RTMP receiver & command glasses to push: $targetUrl")
-        preview.start()
 
         val rEnum = when (res) {
             1 -> LiveStreaming.Resolution.P480
@@ -810,22 +1061,36 @@ class GlassesController private constructor(private val app: Context) {
             else -> LiveStreaming.FrameRate.FPS30
         }
 
-        s.startLive(
-            url = targetUrl,
-            resolution = rEnum,
-            fps = fEnum,
-            streamMode = LiveStreaming.StreamMode.AUTO,
-            mode = LiveStreaming.Mode.HOTSPOT
-        )
+        scope.launch(Dispatchers.IO) {
+            log("Starting local RTMP receiver & command glasses to push: $targetUrl")
+            // 监听没起来就别让眼镜推：否则它只会回一条 RTMP 连接失败，白等一轮超时
+            val started = preview.start()
+            if (!started) {
+                val reason = _ui.value.stream.preview.error ?: "本地 RTMP 监听失败"
+                log("Live stream aborted：$reason")
+                _ui.update { it.copy(stream = it.stream.copy(isStreaming = false, status = reason)) }
+                return@launch
+            }
 
-        _ui.update {
-            it.copy(
-                stream = it.stream.copy(
-                    isStreaming = true,
-                    url = targetUrl,
-                    status = "推流中: $targetUrl"
-                )
+            s.startLive(
+                url = targetUrl,
+                resolution = rEnum,
+                fps = fEnum,
+                streamMode = LiveStreaming.StreamMode.AUTO,
+                mode = LiveStreaming.Mode.HOTSPOT
             )
+
+            _ui.update {
+                it.copy(
+                    stream = it.stream.copy(
+                        isStreaming = true,
+                        url = targetUrl,
+                        resolution = res,
+                        fps = fps,
+                        status = "推流中: $targetUrl"
+                    )
+                )
+            }
         }
     }
 
@@ -835,6 +1100,14 @@ class GlassesController private constructor(private val app: Context) {
         log("Live stream stopped")
         _ui.update {
             it.copy(stream = it.stream.copy(isStreaming = false, status = "已停止"))
+        }
+    }
+
+    /** 刷新「手机在眼镜热点里的地址」：枚举网卡是阻塞调用，丢 IO。 */
+    fun refreshPhoneIps() {
+        scope.launch(Dispatchers.IO) {
+            val ips = LivePreview.addresses()
+            _ui.update { it.copy(stream = it.stream.copy(phoneIps = ips)) }
         }
     }
 
@@ -851,12 +1124,36 @@ class GlassesController private constructor(private val app: Context) {
             log("MediaSync requires Android 10+ (API 29)")
             return
         }
+        // 高清照已经在用 Wi-Fi Direct：再建一个 P2P 组会把两条链路都搅乱
+        if (photoJob.isActive) {
+            log("高清拍照正在使用 Wi-Fi Direct，请稍后再同步相册")
+            _ui.update {
+                it.copy(media = it.media.copy(syncStatus = "高清拍照占用 Wi-Fi Direct，稍后再试"))
+            }
+            return
+        }
+        if (!isSyncingMedia.compareAndSet(false, true)) {
+            log("相册同步已在进行中，忽略重复请求")
+            _ui.update { it.copy(media = it.media.copy(syncStatus = "同步已在进行中")) }
+            return
+        }
 
         scope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(media = it.media.copy(isSyncing = true, syncStatus = "创建 P2P 组中...")) }
+            _ui.update {
+                it.copy(
+                    media = it.media.copy(
+                        isSyncing = true,
+                        syncStatus = "创建 P2P 组中...",
+                        syncProgress = 0f
+                    )
+                )
+            }
             val mediaSync = runCatching { MediaSync(app) }.getOrElse {
                 log("Wi-Fi Direct init failed: ${it.message}")
-                _ui.update { u -> u.copy(media = u.media.copy(isSyncing = false, syncStatus = "Wi-Fi Direct 不可用")) }
+                _ui.update { u ->
+                    u.copy(media = u.media.copy(isSyncing = false, syncStatus = "Wi-Fi Direct 不可用"))
+                }
+                isSyncingMedia.set(false)
                 return@launch
             }
 
@@ -865,12 +1162,17 @@ class GlassesController private constructor(private val app: Context) {
                 log("Wi-Fi Direct group created: ${group.ssid}")
                 _ui.update { it.copy(media = it.media.copy(syncStatus = "指令眼镜连接 Wi-Fi Direct...")) }
 
-                // 通知眼镜接入自建 P2P 组
-                val waitResult = s.enableWifiP2pGcAndWait(group.ssid, group.password, group.frequency, timeoutMs = 12_000)
-                val glassesIp = when (waitResult) {
-                    is QueryResult.Ok -> waitResult.value.ip.ifEmpty { "192.168.49.2" }
-                    else -> "192.168.49.2" // 默认 P2P client IP
+                // 通知眼镜接入自建 P2P 组；进不去就别猜 IP —— 空拉一轮只会更迷惑
+                val waitResult = s.enableWifiP2pGcAndWait(
+                    group.ssid,
+                    group.password,
+                    group.frequency,
+                    timeoutMs = 12_000,
+                )
+                if (waitResult !is QueryResult.Ok || !waitResult.value.isOk || waitResult.value.ip.isEmpty()) {
+                    throw IllegalStateException("眼镜加入 P2P 失败：$waitResult")
                 }
+                val glassesIp = waitResult.value.ip
 
                 log("Glasses joined P2P at $glassesIp. Fetching media list...")
                 _ui.update { it.copy(media = it.media.copy(syncStatus = "读取眼镜媒体清单...")) }
@@ -919,6 +1221,7 @@ class GlassesController private constructor(private val app: Context) {
             } finally {
                 mediaSync.removeGroup()
                 mediaSync.close()
+                isSyncingMedia.set(false)
             }
         }
     }
@@ -953,78 +1256,195 @@ class GlassesController private constructor(private val app: Context) {
         scope.launch(Dispatchers.IO) {
             _ui.update { it.copy(auth = it.auth.copy(isLoading = true, error = null)) }
             try {
-                when (val result = authManager.authenticate(user, pass)) {
-                    is MiAuthManager.AuthStep.Completed -> {
-                        log("Xiaomi login successful. Bound devices: ${result.credentials.size}")
-                        val glasses = result.credentials.firstOrNull { it.tokenHex.isNotEmpty() }
-                        if (glasses != null) {
-                            log("Found bound glasses: ${glasses.deviceName} (${glasses.macAddress})")
-                            setCredentials(glasses.macAddress, glasses.tokenHex)
+                when (val result = authManager.login(user, pass)) {
+                    is LoginResult.Done -> {
+                        val creds = authManager.fetchGlasses(result.auth)
+                        applyFetchedCredentials(user, creds)
+                    }
+                    is LoginResult.NeedsCode -> {
+                        if (!result.email && !result.sms) {
+                            _ui.update {
+                                it.copy(
+                                    auth = it.auth.copy(
+                                        isLoading = false,
+                                        error = "账号需要二次验证，但服务端未返回可用的短信或邮箱方式",
+                                    ),
+                                )
+                            }
+                            return@launch
                         }
+                        val viaEmail = !result.sms && result.email
+                        authManager.requestChallengeCode(viaEmail = viaEmail)
                         _ui.update {
                             it.copy(
                                 auth = it.auth.copy(
-                                    isLoggedIn = true,
+                                    isLoading = false,
+                                    is2FaRequired = true,
                                     username = user,
-                                    devices = result.credentials,
-                                    isLoading = false,
-                                    is2FaRequired = false
-                                )
-                            )
-                        }
-                    }
-                    is MiAuthManager.AuthStep.ChallengeRequired -> {
-                        log("Xiaomi account requires 2FA challenge")
-                        authManager.requestChallengeCode(viaEmail = false)
-                        _ui.update {
-                            it.copy(
-                                auth = it.auth.copy(
-                                    isLoading = false,
-                                    is2FaRequired = true
-                                )
+                                    challengeEmailAvailable = result.email,
+                                    challengeSmsAvailable = result.sms,
+                                    challengeViaEmail = viaEmail,
+                                    error = null,
+                                ),
                             )
                         }
                     }
                 }
+            } catch (e: AuthException) {
+                log("Xiaomi 登录失败：${e.kind}")
+                _ui.update { it.copy(auth = it.auth.copy(isLoading = false, error = formatAuthError(e))) }
             } catch (e: Exception) {
-                log("Xiaomi login error: ${e.message}")
-                _ui.update { it.copy(auth = it.auth.copy(isLoading = false, error = e.message)) }
-            }
-        }
-    }
-
-    fun submitXiaomi2Fa(code: String) {
-        scope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(auth = it.auth.copy(isLoading = true, error = null)) }
-            try {
-                val devs = authManager.submitChallengeCode(code = code, viaEmail = false)
-                val glasses = devs.firstOrNull { it.tokenHex.isNotEmpty() }
-                if (glasses != null) {
-                    setCredentials(glasses.macAddress, glasses.tokenHex)
-                }
+                log("Xiaomi 登录异常：${e.javaClass.simpleName}: ${e.message}")
                 _ui.update {
                     it.copy(
                         auth = it.auth.copy(
-                            isLoggedIn = true,
-                            devices = devs,
                             isLoading = false,
-                            is2FaRequired = false
-                        )
+                            error = e.message ?: "登录失败，请稍后重试",
+                        ),
                     )
                 }
-            } catch (e: Exception) {
-                _ui.update { it.copy(auth = it.auth.copy(isLoading = false, error = e.message)) }
             }
         }
     }
 
-    fun setCredentials(mac: String, tokenHex: String) {
+    fun requestXiaomi2FaCode(viaEmail: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(auth = it.auth.copy(isLoading = true, error = null)) }
+            try {
+                authManager.requestChallengeCode(viaEmail = viaEmail)
+                _ui.update {
+                    it.copy(auth = it.auth.copy(challengeViaEmail = viaEmail, isLoading = false))
+                }
+            } catch (e: AuthException) {
+                log("Xiaomi 验证码发送失败：${e.kind}")
+                _ui.update { it.copy(auth = it.auth.copy(isLoading = false, error = formatAuthError(e))) }
+            } catch (e: Exception) {
+                log("Xiaomi 验证码发送异常：${e.javaClass.simpleName}: ${e.message}")
+                _ui.update {
+                    it.copy(
+                        auth = it.auth.copy(
+                            isLoading = false,
+                            error = e.message ?: "验证码发送失败，请稍后重试",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun submitXiaomi2Fa(code: String, viaEmail: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(auth = it.auth.copy(isLoading = true, error = null)) }
+            try {
+                val auth = authManager.verifyChallengeCode(code = code, viaEmail = viaEmail)
+                val creds = authManager.fetchGlasses(auth)
+                applyFetchedCredentials(_ui.value.auth.username, creds)
+            } catch (e: AuthException) {
+                log("Xiaomi 二次验证失败：${e.kind}")
+                _ui.update { it.copy(auth = it.auth.copy(isLoading = false, error = formatAuthError(e))) }
+            } catch (e: Exception) {
+                log("Xiaomi 二次验证异常：${e.javaClass.simpleName}: ${e.message}")
+                _ui.update {
+                    it.copy(
+                        auth = it.auth.copy(
+                            isLoading = false,
+                            error = e.message ?: "验证失败，请稍后重试",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun logoutXiaomi() {
+        authManager.logout()
+        _ui.update { it.copy(auth = AuthUiState()) }
+        log("已退出小米账号并清理会话 Cookie")
+    }
+
+    /**
+     * 登录/二次验证成功后的统一收尾。
+     *
+     * 没找到可用眼镜时保留 `error`：弹窗要留在原地提示，不能静默关掉。
+     */
+    private fun applyFetchedCredentials(username: String?, creds: List<GlassesCredential>) {
+        val glasses = creds.firstOrNull { it.hasValidToken }
+        if (glasses == null) {
+            log("登录成功，但账号下未找到含有效 encrypt_key 的已绑定眼镜（返回 ${creds.size} 条）")
+            _ui.update {
+                it.copy(
+                    auth = it.auth.copy(
+                        isLoggedIn = true,
+                        username = username,
+                        devices = creds,
+                        isLoading = false,
+                        is2FaRequired = false,
+                        error = "账号下未找到已绑定的眼镜设备（或缺少有效 encrypt_key）",
+                    ),
+                )
+            }
+            return
+        }
+        log("Found bound glasses: ${glasses.name} (${glasses.mac})")
+        setCredentials(glasses.mac, glasses.tokenHex, glasses.name.ifEmpty { "Xiaomi AI Glasses" })
+        _ui.update {
+            it.copy(
+                auth = it.auth.copy(
+                    isLoggedIn = true,
+                    username = username,
+                    devices = creds,
+                    isLoading = false,
+                    is2FaRequired = false,
+                    error = null,
+                ),
+            )
+        }
+    }
+
+    private fun formatAuthError(e: AuthException): String = when (e.kind) {
+        AuthErrorKind.AUTH_REJECTED -> e.message ?: "账号或密码不正确"
+        AuthErrorKind.CHALLENGE_REQUIRED -> e.message ?: "需要二次验证"
+        AuthErrorKind.NETWORK -> e.message ?: "网络请求失败，请检查网络后重试"
+        AuthErrorKind.DECRYPT_FAILED -> "响应解密失败（未重试），请核对接口协议或稍后再试"
+        AuthErrorKind.NO_DEVICE -> e.message ?: "账号下未找到已绑定的眼镜设备"
+    }
+
+    /**
+     * 手动落一对眼镜凭据。
+     *
+     * `tokenHex` 允许带空格 / 冒号（扫码或从别处粘来常见这种写法），统一剥掉再存。
+     * 设备名优先用参数，其次用扫描结果里同 MAC 的那条；都没有就保持原值。
+     */
+    fun setCredentials(mac: String, tokenHex: String, deviceName: String? = null) {
         val cleanMac = mac.trim().uppercase()
-        val cleanToken = tokenHex.trim().lowercase()
-        prefs.edit().putString("address", cleanMac).putString("tokenHex", cleanToken).apply()
-        _ui.update { it.copy(address = cleanMac, tokenHex = cleanToken) }
-        log("Credentials updated: MAC=$cleanMac, Token=${cleanToken.take(6)}...${cleanToken.takeLast(4)}")
+        val cleanToken = tokenHex.replace(" ", "").replace(":", "").trim().lowercase()
+        val resolvedName = deviceName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _ui.value.discoveredDevices
+                .firstOrNull { it.address.equals(cleanMac, ignoreCase = true) }
+                ?.name
+                ?.takeIf { it.isNotEmpty() }
+
+        val editor = prefs.edit()
+            .putString("address", cleanMac)
+            .putString("tokenHex", cleanToken)
+        if (resolvedName != null) editor.putString("deviceName", resolvedName)
+        editor.apply()
+
+        _ui.update {
+            it.copy(
+                address = cleanMac,
+                tokenHex = cleanToken,
+                deviceName = resolvedName ?: it.deviceName,
+                cdmAssociated = CompanionLink.isAssociated(app, cleanMac),
+            )
+        }
+        log("Credentials updated: MAC=$cleanMac, Token=${cleanToken.take(4)}...(len=${cleanToken.length})")
         reconnectNow("credentials updated")
+    }
+
+    /** 清空日志（设置页与探针面板共用）。 */
+    fun clearLogs() {
+        _ui.update { it.copy(logs = emptyList()) }
     }
 
     // ----------------------------------------------------
@@ -1041,7 +1461,7 @@ class GlassesController private constructor(private val app: Context) {
     fun runProbe(action: ProbeAction) {
         when (action) {
             ProbeAction.ClearLogs -> {
-                _ui.update { it.copy(logs = emptyList()) }
+                clearLogs()
                 return
             }
             ProbeAction.P2pAlbum -> {
@@ -1112,15 +1532,8 @@ class GlassesController private constructor(private val app: Context) {
         log("音量 $before% → 目标 $target%（ok=$ok，实际 ${vol.getPercent()}%）")
     }
 
-    private fun hexToBytes(hex: String): ByteArray {
-        val s = hex.trim()
-        val result = ByteArray(s.length / 2)
-        for (i in result.indices) {
-            result[i] = s.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-        return result
-    }
-
+    // `instance` 是长生命周期单例，但内部只持有 applicationContext（见 `get()`），不是泄漏
+    @SuppressLint("StaticFieldLeak")
     companion object {
         @Volatile
         private var instance: GlassesController? = null
@@ -1141,12 +1554,18 @@ class GlassesController private constructor(private val app: Context) {
         /** 手填的 CA（PEM）。非空时优先于 `assets/local-ca.pem` */
         private const val KEY_CLOUD_CA = "cloud_ca"
 
+        /** 没有自签 CA 时是否回落到系统信任库（正式证书场景才开） */
+        private const val KEY_CLOUD_TRUST_SYSTEM_CA = "cloud_trust_system_ca"
+
         private const val DEFAULT_CLOUD_HOST = ""
         private const val DEFAULT_CLOUD_PORT = 8766
 
         /** 一轮说完多久没动静就让眼镜回待机。参考实现是 6 s，这里留点余量给追问 */
         private const val SESSION_IDLE_MS = 8_000L
         private const val IDLE_TICK_MS = 1_000L
+
+        /** 摘下期间每丢这么多帧记一行（一帧 75 ms，100 帧约 7.5 s），免得刷屏 */
+        private const val DROPPED_LOG_EVERY = 100L
 
         /** v2 `capture.deadlineMs` 的缺省值（云端不传时用） */
         private const val CAPTURE_DEADLINE_MS = 12_000L

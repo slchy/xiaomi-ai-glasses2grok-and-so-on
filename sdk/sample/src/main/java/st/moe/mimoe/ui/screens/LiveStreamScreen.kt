@@ -4,14 +4,18 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,11 +31,12 @@ fun LiveStreamScreen(
     onSurfaceReady: (Surface?) -> Unit,
     onStartStream: (url: String, res: Int, fps: Int) -> Unit,
     onStopStream: () -> Unit,
-    modifier: Modifier = Modifier
+    onRefreshIps: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    var selectedRes by remember { mutableIntStateOf(state.resolution) }
-    var selectedFps by remember { mutableIntStateOf(state.fps) }
-    var customUrl by remember { mutableStateOf(state.url) }
+    var selectedRes by rememberSaveable { mutableIntStateOf(state.resolution) }
+    var selectedFps by rememberSaveable { mutableIntStateOf(state.fps) }
+    var customUrl by rememberSaveable { mutableStateOf(state.url) }
 
     Column(
         modifier = modifier
@@ -104,6 +109,20 @@ fun LiveStreamScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(text = "RTMP 直播配置", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = state.status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                state.preview.error?.let { error ->
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
 
                 OutlinedTextField(
@@ -111,8 +130,40 @@ fun LiveStreamScreen(
                     onValueChange = { customUrl = it },
                     label = { Text("推流目标 URL") },
                     modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
+                    singleLine = true,
+                    enabled = !state.isStreaming
                 )
+
+                if (state.phoneIps.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.phoneIps.forEach { (iface, ip) ->
+                                AssistChip(
+                                    onClick = { customUrl = "rtmp://$ip:1935/live/glasses" },
+                                    enabled = !state.isStreaming,
+                                    label = {
+                                        Text(
+                                            text = "$iface: $ip",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                        IconButton(onClick = onRefreshIps) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新本机地址")
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -126,18 +177,21 @@ fun LiveStreamScreen(
                         FilterChip(
                             selected = selectedRes == 1,
                             onClick = { selectedRes = 1 },
+                            enabled = !state.isStreaming,
                             label = { Text("480p") }
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         FilterChip(
                             selected = selectedRes == 2,
                             onClick = { selectedRes = 2 },
+                            enabled = !state.isStreaming,
                             label = { Text("720p") }
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         FilterChip(
                             selected = selectedRes == 3,
                             onClick = { selectedRes = 3 },
+                            enabled = !state.isStreaming,
                             label = { Text("1080p") }
                         )
                     }
@@ -153,12 +207,14 @@ fun LiveStreamScreen(
                         FilterChip(
                             selected = selectedFps == 15,
                             onClick = { selectedFps = 15 },
+                            enabled = !state.isStreaming,
                             label = { Text("15 fps") }
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         FilterChip(
                             selected = selectedFps == 30,
                             onClick = { selectedFps = 30 },
+                            enabled = !state.isStreaming,
                             label = { Text("30 fps") }
                         )
                     }

@@ -9,7 +9,7 @@
 [English](README.en.md) · [演示视频](https://www.bilibili.com/video/BV1jn456gEeQ/) · [SDK 架构](docs/SDK-ARCHITECTURE.md) · [能力矩阵](docs/CAPABILITY-MATRIX.md) · [云端仓库](https://github.com/slchy/dsh-pet-wearable)
 
 [![CI](https://github.com/slchy/xiaomi-ai-glasses2grok-and-so-on/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/slchy/xiaomi-ai-glasses2grok-and-so-on/actions/workflows/ci.yml)
-![SDK](https://img.shields.io/badge/SDK-v0.2.3-blue)
+![SDK](https://img.shields.io/badge/SDK-v0.3.0-blue)
 ![Android](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/Docs-CC0%201.0-lightgrey)
 
@@ -107,7 +107,7 @@ dsh-pet-wearable
 
 ### 引入方式
 
-当前版本是 **`0.2.3`**，还没推到 Maven Central，先装进本地 Maven：
+当前版本是 **`0.3.0`**，还没推到 Maven Central，先装进本地 Maven：
 
 ```bash
 cd sdk
@@ -124,8 +124,8 @@ repositories {
 }
 
 dependencies {
-    implementation("io.github.slchy.glasses2grok:sdk:0.2.3")
-    implementation("io.github.slchy.glasses2grok:sdk-ktx:0.2.3") // 需要 Flow 扩展再加
+    implementation("io.github.slchy.glasses2grok:sdk:0.3.0")
+    implementation("io.github.slchy.glasses2grok:sdk-ktx:0.3.0") // 需要 Flow 扩展再加
 }
 ```
 

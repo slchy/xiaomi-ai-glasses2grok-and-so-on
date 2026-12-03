@@ -9,7 +9,7 @@ Open Bluetooth SPP protocol specs, a modular Android Kotlin SDK, and the miMoe c
 [中文](README.md) · [Demo](https://www.bilibili.com/video/BV1jn456gEeQ/) · [SDK Architecture](docs/SDK-ARCHITECTURE.md) · [Capability Matrix](docs/CAPABILITY-MATRIX.md) · [Cloud Repo](https://github.com/slchy/dsh-pet-wearable)
 
 [![CI](https://github.com/slchy/xiaomi-ai-glasses2grok-and-so-on/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/slchy/xiaomi-ai-glasses2grok-and-so-on/actions/workflows/ci.yml)
-![SDK](https://img.shields.io/badge/SDK-v0.2.3-blue)
+![SDK](https://img.shields.io/badge/SDK-v0.3.0-blue)
 ![Android](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/Docs-CC0%201.0-lightgrey)
 
@@ -45,7 +45,7 @@ dsh-pet-wearable
 ## Sample App: miMoe (`sdk/sample/`)
 
 > [!IMPORTANT]
-> The core SDK is currently at `v0.2.3`. `sdk/sample/` (`st.moe.mimoe`) has dropped the legacy dashboard and v1 fallback logic, folding everything into the Compose UI of a single `PetMainActivity`. It is still being tested on real hardware and will ship with the next release.
+> This content is provided for study and research only. It is not intended for commercial use or production deployment. You use it entirely at your own risk; the author accepts no liability for any direct or indirect loss or legal consequence arising from its use.
 
 <p align="center"><sub>Bluetooth MACs, tokens, server addresses, certificates, and personal gallery photos in the screenshots are redacted.</sub></p>
 
@@ -107,7 +107,7 @@ The protocol engine (`:core`) and Bluetooth I/O (`:transport`) live behind `:fac
 
 ### Gradle Dependency
 
-Artifacts sit at **`0.2.3`** and are not on Maven Central yet. Publish them locally first:
+Artifacts sit at **`0.3.0`** and are not on Maven Central yet. Publish them locally first:
 
 ```bash
 cd sdk
@@ -124,8 +124,8 @@ repositories {
 }
 
 dependencies {
-    implementation("io.github.slchy.glasses2grok:sdk:0.2.3")
-    implementation("io.github.slchy.glasses2grok:sdk-ktx:0.2.3") // optional Flow helpers
+    implementation("io.github.slchy.glasses2grok:sdk:0.3.0")
+    implementation("io.github.slchy.glasses2grok:sdk-ktx:0.3.0") // optional Flow helpers
 }
 ```
 

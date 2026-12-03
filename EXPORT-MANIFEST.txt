@@ -1,7 +1,7 @@
 # 导出清单（由 scripts/ci/export_public.py 生成，勿手改）
 source-repo    private（私有开发树）
 source-commit  omitted（私有开发树；对账见导出日志）
-exported-at    2026-12-03T21:16:57Z
+exported-at    2026-12-03T22:24:27Z
 mock-token     00112233445566778899aabbccddeeff
 transforms
   - 敏感值：测试用握手 token 换成 mock，真机型号换成占位符
@@ -116,7 +116,7 @@ files
   sdk/facade/src/test/kotlin/io/github/slchy/glasses2grok/sdk/ThreadingTest.kt 054a0bbaf8736313
   sdk/gradle/wrapper/gradle-wrapper.jar                                  2db75c40782f5e8b
   sdk/gradle/wrapper/gradle-wrapper.properties                           2caec011a749b18a
-  sdk/gradle.properties                                                  a342a0acb57e5190
+  sdk/gradle.properties                                                  89564f781a296ecd
   sdk/gradlew                                                            a3648413b47ef77a
   sdk/gradlew.bat                                                        2209f919a22528af
   sdk/ktx/build.gradle.kts                                               0d9e3f6f1d5e70c9
@@ -238,4 +238,5 @@ hand-written
   release-notes/v0.1.1.md
   release-notes/v0.2.0.md
   release-notes/v0.2.3.md
+  release-notes/v0.3.0.md
   tests/test_frame.py

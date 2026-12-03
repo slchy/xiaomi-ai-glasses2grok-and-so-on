@@ -63,6 +63,16 @@ internal sealed interface PhotoAction {
     data object Cleanup : PhotoAction
 }
 
+/** 本相位实际该等多久：不超过云端给的总预算。`remainingMs = null` 表示不限。 */
+internal fun budgetedTimeout(phaseCapMs: Long, remainingMs: Long?): Long =
+    when {
+        remainingMs == null -> phaseCapMs
+        // 预算已经用完：立刻超时，让设备先报 `hq_failed`，
+        // 别等云端 504 之后再把一张注定被丢的图发上去
+        remainingMs <= 0L -> 1L
+        else -> minOf(phaseCapMs, remainingMs)
+    }
+
 /**
  * 协作式高清照的状态机（**纯逻辑**，不碰 Android、不起线程、不看时钟）。
  *

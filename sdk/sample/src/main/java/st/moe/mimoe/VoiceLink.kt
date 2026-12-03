@@ -33,11 +33,6 @@ internal class VoiceLink(
     private val useTls: Boolean,
     private val caPem: String?,
     private val trustSystemCa: Boolean = false,
-    /**
-     * 是否在 `Hello` 里自报 v2 能力。
-     * 旧仪表盘只认 v1 控制串，需显式关掉。
-     */
-    private val speakV2: Boolean = true,
     private val log: (String) -> Unit,
     private val onControl: (String) -> Unit,
     private val onCall: (String) -> Unit,
@@ -140,13 +135,6 @@ internal class VoiceLink(
     fun sendImage(jpeg: ByteArray): Boolean {
         if (!helloQueued) return false
         send(Wire.frame(Wire.UP_IMAGE, jpeg))
-        return true
-    }
-
-    /** v1 状态事件（高清照流程的「就绪 / 出图 / 失败」）。通道没就绪时返回 false。 */
-    fun sendStatus(event: String, fields: Map<String, String>): Boolean {
-        if (!helloQueued) return false
-        send(Wire.status(event, *fields.map { it.key to it.value }.toTypedArray()))
         return true
     }
 
@@ -301,7 +289,7 @@ internal class VoiceLink(
         val resumed = attempts > 0
         attempts += 1
         log("已连接 ${if (useTls) "tls" else "tcp"}://$host:$port")
-        onLinkState(if (speakV2) "已连接（协商中）" else "已连接（v1）")
+        onLinkState("已连接（协商中）")
 
         // Hello 也走同一个队列，保证它排在所有音频帧前面
         helloQueued = true
@@ -309,14 +297,13 @@ internal class VoiceLink(
             Wire.hello(
                 deviceId = deviceId,
                 token = token,
-                capabilities = if (speakV2) Wire.capabilities() else null,
+                capabilities = Wire.capabilities(),
                 resumed = resumed,
             ),
         )
         send(Wire.frame(Wire.UP_PING, ByteArray(0)))
-        val proto = if (speakV2) 2 else 1
         log(
-            "已发送 Hello（proto=$proto${if (token.isEmpty()) "，无 token" else ""}" +
+            "已发送 Hello（proto=2${if (token.isEmpty()) "，无 token" else ""}" +
                 "${if (resumed) "，自动重连" else ""}）",
         )
 
@@ -390,14 +377,10 @@ internal class VoiceLink(
                         onAudioStage()
                     }
                     Wire.DOWN_CONTROL -> {
+                        // 云端只在握手期用控制串说鉴权失败；业务原语全走 `Call`。
                         val text = payload.toString(Charsets.UTF_8)
                         log("← 控制 $text")
-                        if (text == "stop") stopSpeaking("被打断")
-                        if (text == "end_session") {
-                            stopLinkState = "已断开"
-                            stopRequested = true
-                            stopReason = "云端结束会话"
-                        } else if (text.startsWith("auth_")) {
+                        if (text.startsWith("auth_")) {
                             stopLinkState = "鉴权失败"
                             stopRequested = true
                             stopReason = "云端鉴权失败（$text）"

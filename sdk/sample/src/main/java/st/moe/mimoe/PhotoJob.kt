@@ -2,6 +2,7 @@ package st.moe.mimoe
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import io.github.slchy.glasses2grok.core.album.AlbumEntry
 import io.github.slchy.glasses2grok.sdk.GlassesSession
 import java.util.concurrent.Executors
@@ -81,24 +82,48 @@ internal class PhotoJob(
     private var checkedBaseline = false
     private var listFailures = 0
 
+    /** 云端给的总预算截止点（`SystemClock.elapsedRealtime()`）；0 = 不限 */
+    private var deadlineAtMs = 0L
+
     /** 正在跑：这期间要丢掉 SPP 的低清回图 */
     val isActive: Boolean get() = fsm.state.isRunning
 
-    /** 本次高清照的请求 id（v2 的 `capture{id}` 原样回给云端；v1 下是本地生成的） */
+    /**
+     * 本次高清照的请求 id（云端 `capture{id}` 原样回给云端）。
+     *
+     * `@Volatile`：`start()` 在调用方线程（云端 reader / 主线程）写，`sendStatus` /
+     * `sendImage` 这两个闭包在 VoiceLink 线程读 —— 没有它就只是「碰巧能看见」。
+     * 同 [PhotoFsm.state] 一样是跨线程的单值交接，不需要锁。
+     */
+    @Volatile
     var captureId: String? = null
         private set
 
     /**
      * 云端请求高清照。
      *
+     * @param budgetMs 云端这一轮给的总预算（`capture{deadlineMs}`）。**必须传**：
+     *   各相位的固定值加起来是 70 s，而云端在 40 s 就判超时并把迟到的图丢掉。
+     *   传了之后每个相位取 `min(本相位上限, 剩余预算)`，预算用完立刻超时 ——
+     *   让设备先报 `hq_failed`，而不是等云端 504 之后再把一张注定被丢的图发上去。
+     *   `null` = 不限（本地探针的拍照没有这个字段）。
      * @return false = 已经在跑（**幂等**：同一张不重复建 P2P，重复 `id=99` 会让眼镜
      *   重新入组，等于白等一轮）。调用方据此回 `capture.failed{code=busy}`，
      *   别静默丢掉 —— 云端会一直等。
      */
-    fun start(session: GlassesSession, id: String = "hq-" + java.util.UUID.randomUUID()): Boolean {
+    fun start(
+        session: GlassesSession,
+        id: String = "hq-" + java.util.UUID.randomUUID(),
+        budgetMs: Long? = null,
+    ): Boolean {
         if (fsm.state.isRunning) {
             log("高清拍照 （已经在等一张了，忽略重复请求）")
             return false
+        }
+        deadlineAtMs = if (budgetMs != null && budgetMs > 0) {
+            SystemClock.elapsedRealtime() + budgetMs
+        } else {
+            0L
         }
         captureId = id
         this.session = session
@@ -108,9 +133,9 @@ internal class PhotoJob(
     }
 
     /**
-     * 取消（云端 `capture.cancel` / `hq_cancel` / 用户改主意）。
+     * 取消（云端 `capture.cancel` / 用户改主意）。
      *
-     * [id] 非空时**只取消同一张**：过期的取消不能把新请求掐掉（v1 垫片里同一条规则）。
+     * [id] 非空时**只取消同一张**：过期的取消不能把新请求掐掉。
      */
     fun cancel(why: String, id: String? = null) {
         if (id != null && id != captureId) {
@@ -184,12 +209,31 @@ internal class PhotoJob(
 
     private fun scheduleStateTimeout(ms: Long) {
         val stage = fsm.state
+        val effective = budgeted(ms)
         stateTimer?.cancel(false)
         stateTimer = timers.schedule(
             { events.offer(PhotoEvent.Timeout(stage)) },
-            ms,
+            effective,
             TimeUnit.MILLISECONDS,
         )
+        if (effective < ms) {
+            log("高清拍照 [$stage] 预算只剩 ${effective}ms（本相位上限 ${ms}ms），到点就报失败")
+        }
+    }
+
+    /**
+     * 本相位的实际超时：不超过云端给的总预算。
+     *
+     * 预算已经用完时返回 1 ms —— 让它立刻按 `Timeout(stage)` 收尾并报 `hq_failed`，
+     * 而不是继续爬起来发一张云端必然丢弃的图。
+     */
+    private fun budgeted(ms: Long): Long {
+        val remaining = if (deadlineAtMs == 0L) {
+            null
+        } else {
+            deadlineAtMs - SystemClock.elapsedRealtime()
+        }
+        return budgetedTimeout(ms, remaining)
     }
 
     private fun cancelStateTimer() {

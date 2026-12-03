@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -51,6 +53,21 @@ class GlassesController private constructor(private val app: Context) {
 
     private val authManager = MiAuthManager(prefs)
 
+    /**
+     * 云端命令的执行线程（单线程 FIFO）。
+     *
+     * 以前 `handleCloudCall` / `handleCloudControl` 直接在 `VoiceLink` 的读线程上跑。
+     * SDK 那条 `SendResult` 组（`capturePhoto` / `requestWakeUp`）本身是入队即返回，
+     * 但 `runNext()` 里会走到 `sink(frame)` —— 真实的 SPP 写。写被流控压住时，
+     * 读循环就跟着停，下行 PCM 与 Pong 一起堵。
+     *
+     * 单线程而不是 `Dispatchers.IO`：`audio.stop` / `session.end` / `capture` 的相对
+     * 顺序有意义（云端按序发，本地必须按序执行），线程池会打乱。
+     */
+    private val cloudCommands = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cloud-cmd").apply { isDaemon = true }
+    }
+
     /** 当前眼镜会话。回调线程与 UI 线程都会读，换会话时用身份核对挡掉迟到的旧事件 */
     @Volatile
     private var session: GlassesSession? = null
@@ -60,6 +77,17 @@ class GlassesController private constructor(private val app: Context) {
     private var voiceLink: VoiceLink? = null
 
     private var isReconnecting = AtomicBoolean(false)
+
+    /**
+     * 会话的 open / close 共用这一把锁。
+     *
+     * `reconnectNow` 与 `disconnect` 各有自己的在途闸门（`isReconnecting` /
+     * `isDisconnecting`），但那是**同类互斥**，管不住两者交叉：服务被拉起、用户点断开、
+     * 云端 `session.end` 叠在一起时，`open` 与 `close` 会同时在 IO 上动同一个 `session`，
+     * 结果是「关掉刚打开的新会话」或者「界面已 DISCONNECTED 却又连上」。
+     * 所有对 [session] 的替换与关闭都必须在这把锁里。
+     */
+    private val sessionLock = Mutex()
 
     /**
      * 是否把眼镜上行音频转发给云端。
@@ -72,6 +100,14 @@ class GlassesController private constructor(private val app: Context) {
     /** 摘下期间丢掉了多少帧（每 100 帧记一行，便于看「到底有没有在推」） */
     private var droppedWhileOff = 0L
 
+    /**
+     * 设备 RX 队列溢出累计丢了多少块上行音频。
+     *
+     * SDK 的 `Audio.droppedBefore` 只在**紧接着空洞的那块**上非零，所以这里累加总账；
+     * 排查「上行断续 / ASR 听不全」时先看这个数是不是 0。
+     */
+    private var droppedAudioChunks = 0L
+
     /** 相册同步单飞：P2P 组只能有一条 */
     private val isSyncingMedia = AtomicBoolean(false)
 
@@ -79,7 +115,7 @@ class GlassesController private constructor(private val app: Context) {
     private val isDisconnecting = AtomicBoolean(false)
 
     /**
-     * 协作式高清照的执行器（原样沿用 `DashboardActivity` 那套：相位机在 [st.moe.mimoe.PhotoFsm]，
+     * 协作式高清照的执行器（相位机在 [st.moe.mimoe.PhotoFsm]，
      * 这里只负责把「动作」接到 v2 的 `CaptureImage` / `Event` 上）。
      */
     private val photoJob: PhotoJob by lazy {
@@ -91,8 +127,6 @@ class GlassesController private constructor(private val app: Context) {
                 val link = voiceLink
                 when {
                     link == null -> Unit
-                    // v1 降级：还是 `hq_armed` / `hq_image` / `hq_failed` 那三条
-                    !link.isV2 -> link.sendStatus(event, fields)
                     // v2：只有「要等用户动手」才需要说；fresh=true 时云端不需要额外信息
                     event == "hq_armed" -> if (fields["fresh"] != "true") {
                         link.sendEventJson(Wire.eventWaitingJson(photoJob.captureId ?: "", WAITING_SAY))
@@ -113,11 +147,7 @@ class GlassesController private constructor(private val app: Context) {
             },
             sendImage = { jpeg ->
                 val link = voiceLink
-                when {
-                    link == null -> false
-                    link.isV2 -> link.sendCaptureImage(photoJob.captureId ?: "", jpeg)
-                    else -> link.sendImage(jpeg)
-                }
+                if (link == null) false else link.sendCaptureImage(photoJob.captureId ?: "", jpeg)
             },
         )
     }
@@ -208,6 +238,7 @@ class GlassesController private constructor(private val app: Context) {
         }
         loadLocalMedia()
         refreshPairedDevices()
+        startIndicatorWorker()
     }
 
     private fun readCloudConfig(): CloudUiState = CloudUiState(
@@ -370,79 +401,93 @@ class GlassesController private constructor(private val app: Context) {
         }
         scope.launch(Dispatchers.IO) {
             try {
-                val addr = _ui.value.address
-                // 空格与冒号由 SDK 的 open(hex) 忽略；这里先归一再判长度，报错才准
-                val tokenHex = _ui.value.tokenHex
-                    .replace(" ", "")
-                    .replace(":", "")
-                    .trim()
-                    .lowercase()
-                if (addr.isBlank() || tokenHex.length != 32) {
-                    log("Cannot reconnect ($reason): missing MAC or 32-char token")
-                    return@launch
+                sessionLock.withLock {
+                    // 拿到锁时可能排在一次 disconnect 之后：那时不该再连
+                    if (isDisconnecting.get()) {
+                        log("Reconnect aborted ($reason)：有断开正在进行")
+                        return@withLock
+                    }
+                    val addr = _ui.value.address
+                    // 空格与冒号由 SDK 的 open(hex) 忽略；这里先归一再判长度，报错才准
+                    val tokenHex = _ui.value.tokenHex
+                        .replace(" ", "")
+                        .replace(":", "")
+                        .trim()
+                        .lowercase()
+                    if (addr.isBlank() || tokenHex.length != 32) {
+                        log("Cannot reconnect ($reason): missing MAC or 32-char token")
+                        return@withLock
+                    }
+                    // 长度够但混进了非 hex 字符：SDK 会在 open() 里抛，界面却已停在 CONNECTING
+                    if (!tokenHex.all { it in "0123456789abcdef" }) {
+                        log("Cannot reconnect ($reason): token 不是 32 位十六进制")
+                        return@withLock
+                    }
+
+                    val adapter = bluetoothAdapter ?: run {
+                        log("Bluetooth not available")
+                        return@withLock
+                    }
+                    if (!adapter.isEnabled) {
+                        log("Bluetooth is OFF")
+                        return@withLock
+                    }
+
+                    val device = runCatching { adapter.getRemoteDevice(addr) }.getOrElse {
+                        log("Invalid Bluetooth device address: $addr")
+                        return@withLock
+                    }
+
+                    // Lint 的 MissingPermission 只认显式的 SecurityException 兜底
+                    val devLabel = try {
+                        device.name ?: "Glasses"
+                    } catch (_: SecurityException) {
+                        "Glasses"
+                    }
+
+                    log("Reconnecting ($reason) -> $devLabel ($addr)...")
+                    _ui.update { it.copy(connectionState = "CONNECTING", petPhase = PetPhase.SLEEPING) }
+
+                    // 先显式停掉旧通道与计时器：换会话后 `voiceLink === created` 的身份核对
+                    // 会把旧会话的迟到回调挡掉，靠回调收尾就漏关云端通道/空闲计时器了
+                    stopVoiceLink()
+                    stopIdleTicker()
+                    session?.close()
+                    session = null
+
+                    val newSession = try {
+                        GlassesSession.open(app, device, tokenHex)
+                    } catch (e: IllegalArgumentException) {
+                        log("Token 格式错误：${e.message}")
+                        _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                        return@withLock
+                    } catch (e: SecurityException) {
+                        log("缺少蓝牙权限，打开会话被拒：${e.message}")
+                        _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                        return@withLock
+                    } catch (e: Exception) {
+                        log("打开会话失败：${e.javaClass.simpleName}: ${e.message}")
+                        _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
+                        return@withLock
+                    }
+
+                    // open 是阻塞的（秒级），期间用户完全可能已经点了断开。
+                    // 不能把「关门之后」才建好的会话装上去，否则界面已 DISCONNECTED 却又连上。
+                    if (isDisconnecting.get()) {
+                        runCatching { newSession.close() }
+                        log("断开在 open 期间到达 → 丢弃刚打开的会话")
+                        return@withLock
+                    }
+                    session = newSession
+
+                    // 迟到的旧会话事件不能改新会话的状态
+                    newSession.addListener { event ->
+                        if (session === newSession) handleGlassesEvent(event)
+                    }
+
+                    // 更新 CDM 伴随设备关联状态
+                    _ui.update { it.copy(cdmAssociated = CompanionLink.isAssociated(app, addr)) }
                 }
-                // 长度够但混进了非 hex 字符：SDK 会在 open() 里抛，界面却已停在 CONNECTING
-                if (!tokenHex.all { it in "0123456789abcdef" }) {
-                    log("Cannot reconnect ($reason): token 不是 32 位十六进制")
-                    return@launch
-                }
-
-                val adapter = bluetoothAdapter ?: run {
-                    log("Bluetooth not available")
-                    return@launch
-                }
-                if (!adapter.isEnabled) {
-                    log("Bluetooth is OFF")
-                    return@launch
-                }
-
-                val device = runCatching { adapter.getRemoteDevice(addr) }.getOrElse {
-                    log("Invalid Bluetooth device address: $addr")
-                    return@launch
-                }
-
-                // Lint 的 MissingPermission 只认显式的 SecurityException 兜底
-                val devLabel = try {
-                    device.name ?: "Glasses"
-                } catch (_: SecurityException) {
-                    "Glasses"
-                }
-
-                log("Reconnecting ($reason) -> $devLabel ($addr)...")
-                _ui.update { it.copy(connectionState = "CONNECTING", petPhase = PetPhase.SLEEPING) }
-
-                // 先显式停掉旧通道与计时器：换会话后 `voiceLink === created` 的身份核对
-                // 会把旧会话的迟到回调挡掉，靠回调收尾就漏关云端通道/空闲计时器了
-                stopVoiceLink()
-                stopIdleTicker()
-                session?.close()
-                session = null
-
-                val newSession = try {
-                    GlassesSession.open(app, device, tokenHex)
-                } catch (e: IllegalArgumentException) {
-                    log("Token 格式错误：${e.message}")
-                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
-                    return@launch
-                } catch (e: SecurityException) {
-                    log("缺少蓝牙权限，打开会话被拒：${e.message}")
-                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
-                    return@launch
-                } catch (e: Exception) {
-                    log("打开会话失败：${e.javaClass.simpleName}: ${e.message}")
-                    _ui.update { it.copy(connectionState = "FAILED", petPhase = PetPhase.SLEEPING) }
-                    return@launch
-                }
-                session = newSession
-
-                // 迟到的旧会话事件不能改新会话的状态
-                newSession.addListener { event ->
-                    if (session === newSession) handleGlassesEvent(event)
-                }
-
-                // 更新 CDM 伴随设备关联状态
-                _ui.update { it.copy(cdmAssociated = CompanionLink.isAssociated(app, addr)) }
-
             } finally {
                 isReconnecting.set(false)
             }
@@ -459,17 +504,20 @@ class GlassesController private constructor(private val app: Context) {
         stopIdleTicker()
         scope.launch(Dispatchers.IO) {
             try {
-                session?.close()
-                session = null
-                stopVoiceLink()
-                preview.stop()
-                resetSessionState()
-                _ui.update {
-                    it.copy(
-                        connectionState = "DISCONNECTED",
-                        petPhase = PetPhase.SLEEPING,
-                        stream = it.stream.copy(isStreaming = false, status = "未推流")
-                    )
+                // 与 reconnectNow 共用这把锁：open 与 close 不能同时在动 session
+                sessionLock.withLock {
+                    session?.close()
+                    session = null
+                    stopVoiceLink()
+                    preview.stop()
+                    resetSessionState()
+                    _ui.update {
+                        it.copy(
+                            connectionState = "DISCONNECTED",
+                            petPhase = PetPhase.SLEEPING,
+                            stream = it.stream.copy(isStreaming = false, status = "未推流")
+                        )
+                    }
                 }
             } finally {
                 isDisconnecting.set(false)
@@ -492,6 +540,7 @@ class GlassesController private constructor(private val app: Context) {
 
         forwarding = true
         droppedWhileOff = 0L
+        droppedAudioChunks = 0L
         sessionSeen = false
         idleEnded = false
         lastActiveAtMs = 0L
@@ -551,6 +600,15 @@ class GlassesController private constructor(private val app: Context) {
                 voiceLink?.sendEventJson(Wire.eventPowerJson(status.batteryPercent, status.isCharging))
             }
             is GlassesEvent.Audio -> {
+                // 设备侧的 RX 队列溢出会**静默丢块**：MASS 头里没有序号，只有 SDK 自己数。
+                // 这是「说了半分钟没响应」这类问题唯一的现场证据，不能不记。
+                if (event.droppedBefore > 0) {
+                    droppedAudioChunks += event.droppedBefore
+                    log(
+                        "上行音频空洞：这块之前丢了 ${event.droppedBefore} 块" +
+                            "（累计 $droppedAudioChunks 块，seq=${event.seq}）",
+                    )
+                }
                 if (!forwarding) {
                     // 已摘下：设备可能还在推「监视级」音频，这类流只会白烧 ASR
                     droppedWhileOff += 1
@@ -590,9 +648,11 @@ class GlassesController private constructor(private val app: Context) {
                 }
             }
             is GlassesEvent.MisSpecEvent -> {
-                // 「招呼」手势（v2 的 summon）。这条报文里没有长按/单击之分，如实上报
-                log("Key: 按键上报 ${event.misSpec.packet.size}B")
-                voiceLink?.sendEventJson(Wire.eventSummonJson())
+                // `id=30 PUBLISH_MIS_SPEC` 是「物理按键被按了一下」（短按拍照 / 长按录像），
+                // 不是「招呼」手势 —— 触控板手势全在 SPP 之外（长按走 Voice `id=10`，单击走 AVRCP）。
+                // 按键类型不在这条报文里（实测），区分不了，所以不上报云端：
+                // 用户真正拍了照这件事由 `Image` 帧承载，那才是云端需要的信号。
+                log("Key: 按键上报 ${event.misSpec.packet.size}B（不上报云端）")
             }
             is GlassesEvent.Image -> {
                 val glanceId = pendingGlance.getAndSet(null)
@@ -610,7 +670,7 @@ class GlassesController private constructor(private val app: Context) {
                         if (!sent) failCapture(glanceId, "failed")
                     }
                     else -> {
-                        // 用户自己拍的图不属于任何请求，仍走 v1 的 Image
+                        // 用户自己拍的图不属于任何请求，走 `Image` 帧（v2 里仍是这条）
                         log("收到照片 ${event.jpeg.size}B（用户自己拍的）")
                         voiceLink?.sendImage(event.jpeg)
                     }
@@ -779,8 +839,14 @@ class GlassesController private constructor(private val app: Context) {
             log = { line -> log("Cloud: $line") },
             onV2Ready = { if (voiceLink === created) pushInitialV2State() },
             onLinkState = { state -> if (voiceLink === created) _ui.update { it.copy(cloudStatus = state) } },
-            onControl = { cmd -> if (voiceLink === created) handleCloudControl(cmd) },
-            onCall = { json -> if (voiceLink === created) handleCloudCall(json) },
+            onControl = { cmd ->
+                // 必须离开读线程：这条回调在读循环里同步调用，堵住它就堵住下行 PCM / Pong。
+                // 身份核对放进来再查一次：排队期间通道可能已经被换掉。
+                cloudCommands.execute { if (voiceLink === created) handleCloudControl(cmd) }
+            },
+            onCall = { json ->
+                cloudCommands.execute { if (voiceLink === created) handleCloudCall(json) }
+            },
             onSpeaking = { isSpeaking ->
                 if (voiceLink === created) {
                     if (isSpeaking) {
@@ -836,24 +902,42 @@ class GlassesController private constructor(private val app: Context) {
     }
 
     /**
+     * 内侧指示灯的目标状态（合并式）。
+     *
+     * `syncVoiceStatus` 是阻塞下发，而亮/灭可能连续到达（播报一开始就被打断）。
+     * 以前每次亮灭各起一个协程，慢的 `tts=1` 可以盖住已经发出的 `tts=0`，灯就一直亮着。
+     * 合并通道只保留**最新目标值** + 单消费者按下发顺序执行，最终状态一定等于最后一次意图。
+     */
+    private val indicatorTarget = kotlinx.coroutines.channels.Channel<Boolean>(
+        kotlinx.coroutines.channels.Channel.CONFLATED,
+    )
+
+    private fun startIndicatorWorker() {
+        scope.launch(Dispatchers.IO) {
+            for (speaking in indicatorTarget) {
+                val s = session ?: continue
+                runCatching {
+                    s.syncVoiceStatus(voice = 1, tts = if (speaking) 1 else 0, operating = 2)
+                }.onSuccess { result ->
+                    if (result is SendResult.Rejected) {
+                        log("指示灯下发被拒：${result.code} ${result.reason}")
+                    }
+                }.onFailure {
+                    log("指示灯下发异常：${it.javaClass.simpleName}: ${it.message}")
+                }
+            }
+        }
+    }
+
+    /**
      * 云端播报状态 → 眼镜内侧指示灯（`Voice id=5` 的 `tts` 字段）。
      *
      * 真机实测：`tts=1` 常亮、`tts=0` 回到闪烁；没有活跃会话时这条帧不动灯。
-     * 下发是阻塞的，所以丢 IO；会话没了就什么都不做。
+     * 下发是阻塞的，所以丢给 [indicatorTarget] 的单消费者；会话没了就什么都不做。
      */
     private fun setAssistantSpeaking(speaking: Boolean) {
-        val s = session ?: return
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                s.syncVoiceStatus(voice = 1, tts = if (speaking) 1 else 0, operating = 2)
-            }.onSuccess { result ->
-                if (result is SendResult.Rejected) {
-                    log("指示灯下发被拒：${result.code} ${result.reason}")
-                }
-            }.onFailure {
-                log("指示灯下发异常：${it.javaClass.simpleName}: ${it.message}")
-            }
-        }
+        if (session == null) return
+        indicatorTarget.trySend(speaking)
     }
 
     /**
@@ -911,30 +995,20 @@ class GlassesController private constructor(private val app: Context) {
     }
 
     /**
-     * v1 降级：老服务端只发控制串。语义与 v2 原语一一对应，翻译后走同一批处理器
-     * （与云端仓 `wire-v1.ts` 的垫片同构，所以两边行为一致）。
+     * 下行控制串。云端只在握手期用它说鉴权失败（业务原语全走 `handleCloudCall`），
+     * 这里只保留鉴权分支；别的串记一行日志即可。
      */
     private fun handleCloudControl(cmd: String) {
-        when (cmd) {
-            "stop" -> voiceLink?.stopPlayback()
-            "stop_capture" -> stopCapture("云端 stop_capture")
-            "end_session" -> disconnect()
-            "take_photo" -> startCapture(v1CaptureId(), "glance", CAPTURE_DEADLINE_MS)
-            "take_photo_hq" -> startCapture(v1CaptureId(), "detail", HQ_DEADLINE_MS)
-            "hq_cancel" -> {
-                photoJob.cancel("云端 hq_cancel")
-                if (pendingGlance.getAndSet(null) != null) glanceTimeout?.cancel()
-            }
-            else -> if (cmd.startsWith("auth_")) {
-                log("云端拒绝鉴权（$cmd）：token 不对或已过期，检查「云端通道」里的 token 后重连")
-                _ui.update { it.copy(cloudStatus = "鉴权失败") }
-            } else {
-                log("Cloud control（未识别）：$cmd")
-            }
+        if (cmd.startsWith("auth_")) {
+            log("云端拒绝鉴权（$cmd）：token 不对或已过期，检查「云端通道」里的 token 后重连")
+            _ui.update { it.copy(cloudStatus = "鉴权失败") }
+        } else {
+            log("Cloud control（未识别）：$cmd")
         }
     }
 
-    private fun v1CaptureId(): String = "v1-" + UUID.randomUUID().toString().take(8)
+    /** 本地探针发起的拍照：云端没给请求 id，自己生成一个短 id 便于日志对齐。 */
+    private fun probeCaptureId(): String = "probe-" + UUID.randomUUID().toString().take(8)
 
     /**
      * `listen.stop`：只停采集，**不断会话** —— 告别语还得靠它播完。
@@ -962,7 +1036,7 @@ class GlassesController private constructor(private val app: Context) {
     /**
      * `capture{id,intent}`。
      *
-     * 幂等（v1 垫片与云端都会重发同一 id）：
+     * 幂等（云端可能重发同一 id）：
      * - **同一 id 再来一次 → 直接忽略**（at-most-once，不能再回 `failed`）
      * - 另一个 id 在途 → 回 `busy`，绝不开第二条 P2P
      * - `detail` 交给 [PhotoJob] 的单飞判断；它记着当前 id，所以能区分「重复」与「撞车」
@@ -979,8 +1053,9 @@ class GlassesController private constructor(private val app: Context) {
                 else failCapture(id, "busy")
                 return
             }
-            // 高清要等用户按快门，走原来那套相位机
-            if (!photoJob.start(s, id)) failCapture(id, "busy")
+            // 高清要等用户按快门，走原来那套相位机。
+            // `deadlineMs` 必须传下去：云端 40 s 就判超时，不传的话这边会按 70 s 爬。
+            if (!photoJob.start(s, id, budgetMs = deadlineMs)) failCapture(id, "busy")
             return
         }
         // glance：SPP 直出，一张就走
@@ -1181,38 +1256,68 @@ class GlassesController private constructor(private val app: Context) {
                 log("Found ${remoteFiles.size} media files on glasses")
 
                 val localDir = File(app.getExternalFilesDir(null), "glasses_media").apply { mkdirs() }
-                var downloaded = 0
 
-                remoteFiles.forEachIndexed { idx, item ->
+                // 先把「要下哪些」定下来：进度要按**字节**算，就得先知道总字节数。
+                // 只按条目序号走会让 200 MB 视频和 1 MB 照片等权，进度条看着一直在动、
+                // 实际卡在大文件上。
+                data class Pending(val file: MediaSync.RemoteFile, val name: String, val target: File)
+
+                val pending = remoteFiles.mapNotNull { item ->
                     val pick = if (item.plain) item to item.name else {
                         val children = MediaSync.listFolder(glassesIp, item)
                         MediaSync.pickFromFolder(item, children)
-                    }
+                    } ?: return@mapNotNull null
+                    val (fileToDownload, finalName) = pick
+                    val target = File(localDir, finalName)
+                    if (target.exists()) null else Pending(fileToDownload, finalName, target)
+                }
+                val totalBytes = pending.sumOf { it.file.size }.coerceAtLeast(1L)
+                var doneBytes = 0L
+                var lastPercent = -1
 
-                    if (pick != null) {
-                        val (fileToDownload, finalName) = pick
-                        val targetFile = File(localDir, finalName)
-                        if (!targetFile.exists()) {
-                            _ui.update {
-                                it.copy(
-                                    media = it.media.copy(
-                                        syncStatus = "下载 [${idx + 1}/${remoteFiles.size}] $finalName",
-                                        syncProgress = (idx + 1).toFloat() / remoteFiles.size
-                                    )
-                                )
-                            }
-                            MediaSync.download(glassesIp, fileToDownload, targetFile) { _ -> }
-                            // 存入手机系统相册
-                            targetFile.inputStream().use { input ->
-                                mediaSync.saveToGallery(finalName, fileToDownload.fileAdded, input)
-                            }
-                            downloaded++
+                pending.forEachIndexed { idx, p ->
+                    _ui.update {
+                        it.copy(
+                            media = it.media.copy(
+                                syncStatus = "下载 [${idx + 1}/${pending.size}] ${p.name}",
+                                syncProgress = (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f),
+                            )
+                        )
+                    }
+                    MediaSync.download(glassesIp, p.file, p.target) { bytes ->
+                        val overall = ((doneBytes + bytes).toFloat() / totalBytes).coerceIn(0f, 1f)
+                        // 每个 64 KB 块都写一次 StateFlow 会让 Compose 白重组几千次，
+                        // 只在整百分比变化时推一次。
+                        val percent = (overall * 100).toInt()
+                        if (percent != lastPercent) {
+                            lastPercent = percent
+                            _ui.update { it.copy(media = it.media.copy(syncProgress = overall)) }
                         }
+                    }
+                    doneBytes += p.file.size
+                    // 存进手机系统相册。
+                    //
+                    // **双份是有意的**：app 目录那份是稳定的本地路径，`loadLocalMedia()` 与
+                    // 播放/预览直接读它，不需要 MediaStore 的 content URI 与读媒体权限；
+                    // MediaStore 那份是给用户在系统相册里看到的。去掉任一份都要改
+                    // 「相册页怎么列出/打开文件」，不是这次的范围。
+                    // 代价是大视频占两份空间 —— 真要省，改成只存 MediaStore 并让相册页查它。
+                    p.target.inputStream().use { input ->
+                        mediaSync.saveToGallery(p.name, p.file.fileAdded, input)
                     }
                 }
 
+                val downloaded = pending.size
                 log("Media sync completed: $downloaded new items")
-                _ui.update { it.copy(media = it.media.copy(isSyncing = false, syncStatus = "同步完成，新增 $downloaded 项")) }
+                _ui.update {
+                    it.copy(
+                        media = it.media.copy(
+                            isSyncing = false,
+                            syncProgress = 1f,
+                            syncStatus = "同步完成，新增 $downloaded 项",
+                        )
+                    )
+                }
                 loadLocalMedia()
 
             } catch (e: Exception) {
@@ -1477,7 +1582,7 @@ class GlassesController private constructor(private val app: Context) {
                 return
             }
             ProbeAction.Capture -> {
-                startCapture(v1CaptureId(), "glance", CAPTURE_DEADLINE_MS)
+                startCapture(probeCaptureId(), "glance", CAPTURE_DEADLINE_MS)
                 return
             }
             else -> Unit
@@ -1569,7 +1674,6 @@ class GlassesController private constructor(private val app: Context) {
 
         /** v2 `capture.deadlineMs` 的缺省值（云端不传时用） */
         private const val CAPTURE_DEADLINE_MS = 12_000L
-        private const val HQ_DEADLINE_MS = 45_000L
 
         /** 高清要等用户按快门时，请云端念的一句 */
         private const val WAITING_SAY = "好，请按一下眼镜上的快门，我等着。"

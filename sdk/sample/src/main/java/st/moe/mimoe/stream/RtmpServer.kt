@@ -16,6 +16,17 @@ import kotlin.concurrent.thread
  * nginx-rtmp, then FLV audio (type 8), video (type 9) and metadata (type 18) messages to [Listener].
  */
 class RtmpServer(private val port: Int, private val listener: Listener) {
+    private companion object {
+        /**
+         * 会话 socket 的读超时。
+         *
+         * 推流端正常情况下一直在发包，15 s 完全收不到东西只能是链路死了
+         * （断网但没发 RST 时 `readFully` 会永久阻塞）。设了这个超时，accept 循环
+         * 才能从「揣兜里走出 Wi-Fi 覆盖」这种死链里自己爬出来。
+         */
+        const val SESSION_READ_TIMEOUT_MS = 15_000
+    }
+
     interface Listener {
         fun onLog(line: String)
         fun onPublish(client: String, app: String, stream: String) {}
@@ -40,6 +51,10 @@ class RtmpServer(private val port: Int, private val listener: Listener) {
                 val s = try { ss.accept() } catch (_: Throwable) { break }
                 socket = s
                 s.tcpNoDelay = true
+                // 断网但没发 RST（揣兜里走出 Wi-Fi 覆盖最常见）：没有读超时的话
+                // `readFully` 会永久阻塞，accept 循环串行卡死 —— 再次推流连不上，且无日志。
+                // 超时抛 SocketTimeoutException，落到下面的 onFailure 记一行并回到 accept。
+                s.soTimeout = SESSION_READ_TIMEOUT_MS
                 val peer = s.inetAddress.hostAddress.orEmpty()
                 listener.onLog("RTMP: client $peer")
                 runCatching { Session(s, peer).run() }.onFailure {

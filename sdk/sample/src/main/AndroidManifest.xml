@@ -52,20 +52,6 @@
             </intent-filter>
         </activity>
 
-        <!-- 兼容保留：单页仪表盘 -->
-        <activity
-            android:name=".DashboardActivity"
-            android:exported="true"
-            android:label="仪表盘 (旧版)"
-            android:screenOrientation="portrait" />
-
-        <!-- 兼容保留：协议探针 -->
-        <activity
-            android:name=".MainActivity"
-            android:exported="true"
-            android:label="探针面板"
-            android:screenOrientation="portrait" />
-
         <!-- 前台服务：connectedDevice 类型常驻守护与重连 -->
         <service
             android:name=".runtime.GlassesService"

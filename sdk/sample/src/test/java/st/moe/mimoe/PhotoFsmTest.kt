@@ -131,4 +131,27 @@ class PhotoFsmTest {
         assertFalse(fsm.state.isRunning)
         assertTrue(fsm.state.isTerminal)
     }
+
+    // ------------------------------------------------------- 云端预算（deadlineMs）
+
+    @Test
+    fun `没有预算时用本相位上限`() {
+        assertEquals(20_000L, budgetedTimeout(20_000L, null))
+    }
+
+    @Test
+    fun `预算比本相位上限小就按预算`() {
+        assertEquals(3_000L, budgetedTimeout(20_000L, 3_000L))
+    }
+
+    @Test
+    fun `预算比本相位上限大仍按上限，不会白等`() {
+        assertEquals(20_000L, budgetedTimeout(20_000L, 60_000L))
+    }
+
+    @Test
+    fun `预算耗尽立刻超时：让设备先报 hq_failed，而不是发一张注定被丢的图`() {
+        assertEquals(1L, budgetedTimeout(20_000L, 0L))
+        assertEquals(1L, budgetedTimeout(20_000L, -5_000L))
+    }
 }

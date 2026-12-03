@@ -7,9 +7,9 @@ import java.io.ByteArrayOutputStream
  *
  * 与云端 `src/frame.ts` 同构，无第三方依赖：只做字节编解码，不做 IO。
  *
- * v2 只新增帧类型，不改旧帧含义，版本由 `Hello` → `Welcome` 协商：
+ * 版本由 `Hello` → `Welcome` 协商，没有降级路径（云端 2026-12-03 起对非 v2 连接直接断开）：
  * - 收到 `Welcome`：使用 `Call` / `Event` / `CaptureImage`
- * - 未收到 `Welcome`：退回 v1 控制串与状态帧
+ * - 未收到 `Welcome`：连接已被云端关掉，什么都不发
  */
 internal object Wire {
 
@@ -18,9 +18,6 @@ internal object Wire {
     const val UP_IMAGE = 2
     const val UP_WAKE = 3
     const val UP_PING = 4
-
-    /** v1 状态事件（UTF-8 JSON）：高清照流程的「就绪 / 出图 / 失败」 */
-    const val UP_STATUS = 5
     const val UP_HELLO = 6
 
     /** v2 一条原语事件，UTF-8 JSON `DeviceEvent` */
@@ -32,7 +29,7 @@ internal object Wire {
     // 下行
     const val DOWN_AUDIO = 1
 
-    /** v1 控制串 */
+    /** 下行控制串：只剩鉴权失败（`auth_*`，握手期）与调试口下发 */
     const val DOWN_CONTROL = 2
 
     /** v2 一个原语操作，UTF-8 JSON `DeviceCall` */
@@ -94,7 +91,7 @@ internal object Wire {
     fun capabilities(): String = buildString {
         append("{\"audioIn\":\"msbc\"")
         append(",\"capture\":{\"glance\":{\"needsUser\":false},\"detail\":{\"needsUser\":true}}")
-        append(",\"presence\":true,\"power\":true,\"summon\":true")
+        append(",\"presence\":true,\"power\":true,\"summon\":false")
         append(",\"listenStart\":true,\"played\":true")
         // 固件唤醒词会被 ASR 识别成一整句，它不是对话
         append(",\"ignorePhrases\":[\"小爱同学\"]}")
@@ -112,8 +109,6 @@ internal object Wire {
         append(charging?.toString() ?: "null")
         append('}')
     }
-
-    fun eventSummonJson(): String = "{\"kind\":\"summon\"}"
 
     fun eventPlayedJson(): String = "{\"kind\":\"played\"}"
 
@@ -162,18 +157,6 @@ internal object Wire {
                 }
             }
         }
-    }
-
-    /** v1 状态事件（UTF-8 JSON）。 */
-    fun status(event: String, vararg fields: Pair<String, String>): ByteArray {
-        val json = buildString {
-            append("{\"ev\":\"").append(escape(event)).append('"')
-            for ((key, value) in fields) {
-                append(",\"").append(escape(key)).append("\":\"").append(escape(value)).append('"')
-            }
-            append('}')
-        }
-        return frame(UP_STATUS, json.toByteArray(Charsets.UTF_8))
     }
 
     /** 增量解帧。一次 `push` 可能拿到半帧，也可能拿到好几帧。 */

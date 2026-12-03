@@ -60,19 +60,6 @@ class WireTest {
         assertFalse(json.contains("\t"))
     }
 
-    @Test
-    fun `status 的转义：引号与反斜杠`() {
-        val frame = Wire.status("hq_armed", "fresh" to "true", "note" to "a\"b\\c")
-        assertEquals(Wire.UP_STATUS, typeOf(frame))
-        assertEquals("""{"ev":"hq_armed","fresh":"true","note":"a\"b\\c"}""", bodyOf(frame))
-    }
-
-    @Test
-    fun `status 的事件名与字段名也要转义`() {
-        val frame = Wire.status("ev\"1", "k\n1" to "v\t1")
-        assertEquals("""{"ev":"ev\"1","k\n1":"v\t1"}""", bodyOf(frame))
-    }
-
     // ------------------------------------------------------------------- frame
 
     @Test
@@ -109,7 +96,8 @@ class WireTest {
         assertTrue(caps.contains(""""detail":{"needsUser":true}"""))
         assertTrue(caps.contains(""""presence":true"""))
         assertTrue(caps.contains(""""power":true"""))
-        assertTrue(caps.contains(""""summon":true"""))
+        // 物理按键不是「招呼」手势：触控板手势全在 SPP 之外，App 发不出 summon
+        assertTrue(caps.contains(""""summon":false"""))
         assertTrue(caps.contains(""""listenStart":true"""))
         assertTrue(caps.contains(""""played":true"""))
     }
@@ -117,10 +105,9 @@ class WireTest {
     // ------------------------------------------------------------- v2 事件 JSON
 
     @Test
-    fun `v2 事件 JSON：presence、summon、played`() {
+    fun `v2 事件 JSON：presence、played`() {
         assertEquals("""{"kind":"presence","wearing":true}""", Wire.eventPresenceJson(true))
         assertEquals("""{"kind":"presence","wearing":false}""", Wire.eventPresenceJson(false))
-        assertEquals("""{"kind":"summon"}""", Wire.eventSummonJson())
         assertEquals("""{"kind":"played"}""", Wire.eventPlayedJson())
     }
 
@@ -231,7 +218,7 @@ class WireTest {
     @Test
     fun `Decoder 按奇数块喂也能拼出完整帧`() {
         val payload = ByteArray(7) { (it + 100).toByte() }
-        val frame = Wire.frame(Wire.UP_STATUS, payload)
+        val frame = Wire.frame(Wire.UP_EVENT, payload)
         val decoder = Wire.Decoder()
         val got = mutableListOf<Pair<Int, ByteArray>>()
         var offset = 0
@@ -241,7 +228,7 @@ class WireTest {
             offset += size
         }
         assertEquals(1, got.size)
-        assertEquals(Wire.UP_STATUS, got[0].first)
+        assertEquals(Wire.UP_EVENT, got[0].first)
         assertTrue(payload.contentEquals(got[0].second))
     }
 
@@ -269,7 +256,7 @@ class WireTest {
 
     @Test
     fun `Decoder 的 reset 丢掉上一条连接的半帧`() {
-        val stale = Wire.frame(Wire.UP_STATUS, ByteArray(8) { 1 })
+        val stale = Wire.frame(Wire.UP_WAKE, ByteArray(8) { 1 })
         val fresh = Wire.frame(Wire.UP_EVENT, ByteArray(4) { 2 })
         val decoder = Wire.Decoder()
         // 上一条连接只发到一半，帧头都不完整

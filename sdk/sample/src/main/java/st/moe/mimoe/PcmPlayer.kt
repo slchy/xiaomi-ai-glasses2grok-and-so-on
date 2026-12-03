@@ -25,6 +25,16 @@ internal class PcmPlayer(
     private companion object {
         /** 积压 / underrun 的采样间隔。一轮播报通常 3–10 s，够看出趋势又不刷屏 */
         const val STATS_EVERY_MS = 5_000L
+
+        /**
+         * 下行播放队列上限：10 s 的量（24 kHz × 16 bit 单声道 = 48 B/ms）。
+         *
+         * 正常 TTS 是实时流，队列只会有几百毫秒；但云端异常狂推、或者换了 provider
+         * 出 bug 时，无界队列会静默吃光内存 —— 和 `VoiceLink.outbox` 的 8 MB 封顶同理。
+         * 超了丢**最旧**的：宁可听见跳跃，也不能 OOM。
+         */
+        const val MAX_QUEUED_BYTES = 24_000L * 2L * 10L
+        const val BYTES_PER_MS = 48L
     }
 
     private val queue = LinkedBlockingQueue<ByteArray>()
@@ -184,8 +194,20 @@ internal class PcmPlayer(
     fun write(pcm: ByteArray) {
         if (!running || pcm.isEmpty()) return
         queuedBytes.addAndGet(pcm.size.toLong())
-        if (!queue.offer(pcm)) {
-            queuedBytes.addAndGet(-pcm.size.toLong())
+        queue.offer(pcm)
+        trimQueue()
+    }
+
+    /** 队列超出上限就丢最旧的，直到回到上限内（无界队列在这里变成有界）。 */
+    private fun trimQueue() {
+        var dropped = 0L
+        while (queuedBytes.get() > MAX_QUEUED_BYTES) {
+            val oldest = queue.poll() ?: break
+            queuedBytes.addAndGet(-oldest.size.toLong())
+            dropped += oldest.size.toLong()
+        }
+        if (dropped > 0L) {
+            log("播放队列超上限，丢弃最旧 ${dropped / BYTES_PER_MS}ms 音频（上限 ${MAX_QUEUED_BYTES / BYTES_PER_MS}ms）")
         }
     }
 

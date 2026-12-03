@@ -40,9 +40,19 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          cp sdk/sample/build/outputs/apk/debug/sample-debug.apk \
-             "dist/xiaomi-ai-glasses-sample-${VERSION}-debug.apk"
-          cp sdk/*/build/libs/*.jar dist/ 2>/dev/null || true
+
+          # APK 文件名由模块的 archivesName 决定（`:sample` 设成 `miMoe`），
+          # 别再写死 `sample-debug.apk` —— 改名一次 v0.3.0 的 Release 就挂在这。
+          apk="$(find sdk/sample/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)"
+          if [ -z "$apk" ]; then
+            echo "没找到 sample 的 debug APK（看上面 Assemble 的输出）" >&2
+            ls -R sdk/sample/build/outputs 2>/dev/null >&2 || true
+            exit 1
+          fi
+          cp "$apk" "dist/xiaomi-ai-glasses-sample-${VERSION}-debug.apk"
+
+          # 只收**本次版本号**的 jar：构建缓存里可能还躺着旧版的同名产物。
+          cp sdk/*/build/libs/*-"${VERSION}".jar dist/ 2>/dev/null || true
           # AAR 的默认文件名是 <module>-release.aar，不带版本 —— 重命名后再挂出去
           for aar in sdk/*/build/outputs/aar/*-release.aar; do
             [ -e "$aar" ] || continue
